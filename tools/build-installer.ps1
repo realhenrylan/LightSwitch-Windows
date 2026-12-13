@@ -163,17 +163,20 @@ if (-not $SkipPublish) {
 
 $publish = (Resolve-Path -LiteralPath $publish).Path
 $appExe = Join-Path $publish 'LightSwitch.exe'
-if (-not (Test-Path -LiteralPath $appExe)) {
-    throw "The publish folder '$publish' does not contain LightSwitch.exe. Run build.ps1 -Publish first."
+$settingsExe = Join-Path $publish 'LightSwitch.Settings.exe'
+if (-not (Test-Path -LiteralPath $appExe) -or -not (Test-Path -LiteralPath $settingsExe)) {
+    throw "The publish folder '$publish' must contain both LightSwitch.exe and LightSwitch.Settings.exe. Run build.ps1 -Publish first."
 }
 
 # A running copy would keep files locked while Inno Setup packages them.
-Get-Process -Name 'LightSwitch' -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -and $_.Path.StartsWith($publish, [StringComparison]::OrdinalIgnoreCase) } |
-    ForEach-Object {
-        Write-Host "Stopping running instance: $($_.Path)" -ForegroundColor Yellow
-        Stop-Process -Id $_.Id -Force
-    }
+foreach ($procName in @('LightSwitch', 'LightSwitch.Settings')) {
+    Get-Process -Name $procName -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($publish, [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object {
+            Write-Host "Stopping running instance: $($_.Path)" -ForegroundColor Yellow
+            Stop-Process -Id $_.Id -Force
+        }
+}
 
 $iss = Join-Path $root 'installer\LightSwitch.iss'
 if (-not (Test-Path -LiteralPath $iss)) {

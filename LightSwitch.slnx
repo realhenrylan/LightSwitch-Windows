@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/LightSwitch.App/LightSwitch.App.csproj" />
     <Project Path="src/LightSwitch.Core/LightSwitch.Core.csproj" />
+    <Project Path="src/LightSwitch.Daemon/LightSwitch.Daemon.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/LightSwitch.Tests/LightSwitch.Tests.csproj" />

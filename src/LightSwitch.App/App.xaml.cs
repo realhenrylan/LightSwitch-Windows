@@ -5,21 +5,16 @@ namespace LightSwitch.App;
 
 public partial class App : Application
 {
-    public static new App Current => (App)Application.Current;
+    private MainWindow? _window;
 
-    public AppHost Host { get; private set; } = null!;
+    public SettingsHostClient Host { get; private set; } = null!;
 
     public App()
     {
         InitializeComponent();
 
-        // AppHost.Start() initializes the log later; do it here too so anything
-        // that goes wrong before that point still reaches the log file.
-        Log.Initialize(AppPaths.LogPath);
+        Log.Initialize(AppPaths.LogPath, "Settings");
 
-        // Without these three handlers an exception in a XAML event handler
-        // terminates the process with no trace in the log. A tray utility is
-        // more useful alive than silently gone, so keep running and log instead.
         UnhandledException += (_, e) =>
         {
             if (e.Exception is { } exception)
@@ -28,8 +23,6 @@ public partial class App : Application
             }
             else
             {
-                // Exceptions that crossed the native/XAML boundary can arrive
-                // without a managed Exception object.
                 Log.Error($"Unhandled UI exception: {e.Message}");
             }
 
@@ -49,9 +42,23 @@ public partial class App : Application
         };
     }
 
-    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
-        Host = new AppHost(Program.StartupArgs);
-        Host.Start();
+        Host = new SettingsHostClient();
+        var connected = await Host.ConnectAndLoadAsync();
+        if (!connected)
+        {
+            NativeMethods.MessageBoxW(
+                IntPtr.Zero,
+                Host.StartupError ?? "无法连接到 LightSwitch 后台服务。",
+                "LightSwitch",
+                0x10);
+            Host.Dispose();
+            Exit();
+            return;
+        }
+
+        _window = new MainWindow(Host);
+        _window.ShowAndActivate();
     }
 }

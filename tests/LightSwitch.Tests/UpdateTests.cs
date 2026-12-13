@@ -551,6 +551,20 @@ public sealed class GitHubReleaseClientTests
         Assert.Equal(ReleaseFetchStatus.InvalidResponse, result.Status);
     }
 
+    [Fact]
+    public void OversizedResponseIsRejectedAsInvalidResponse()
+    {
+        using var client = new GitHubReleaseClient(new UpdateCheckOptions(), new StubHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(new byte[4 * 1024 * 1024 + 64]),
+            })));
+
+        var result = client.FetchReleasesAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+        Assert.Equal(ReleaseFetchStatus.InvalidResponse, result.Status);
+    }
+
     private sealed class StubHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
@@ -663,6 +677,102 @@ public sealed class UpdateDownloaderTests
                 CancellationToken.None).GetAwaiter().GetResult();
 
             Assert.Equal(UpdateDownloadStatus.TooLarge, result.Status);
+        }
+        finally
+        {
+            DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public void RedirectToUntrustedHostIsRejectedWithoutContactingIt()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var payload = new byte[] { 1, 2, 3, 4 };
+            var hash = Hash(payload);
+            var evilContacted = false;
+            var handler = new StubHandler((request, _) =>
+            {
+                if (request.RequestUri == new Uri(ChecksumUrl))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($"{hash}  {FileName}"),
+                    });
+                }
+
+                if (request.RequestUri!.Host.Equals("evil.example", StringComparison.OrdinalIgnoreCase))
+                {
+                    evilContacted = true;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(payload),
+                    });
+                }
+
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("https://evil.example/hijacked.exe");
+                return Task.FromResult(redirect);
+            });
+
+            using var downloader = new UpdateDownloader(new UpdateCheckOptions(), handler);
+            var result = downloader.DownloadAsync(Asset(), ChecksumAsset(hash), directory, null,
+                CancellationToken.None).GetAwaiter().GetResult();
+
+            Assert.Equal(UpdateDownloadStatus.InvalidAsset, result.Status);
+            Assert.False(evilContacted);
+        }
+        finally
+        {
+            DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public void RedirectToGitHubCdnIsFollowedAndVerified()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var payload = new byte[] { 7, 8, 9, 10 };
+            var hash = Hash(payload);
+            var cdnUrl = "https://objects.githubusercontent.com/github-production-release-asset/test.exe";
+            var handler = new StubHandler((request, _) =>
+            {
+                if (request.RequestUri == new Uri(ChecksumUrl))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($"{hash}  {FileName}"),
+                    });
+                }
+
+                if (request.RequestUri == new Uri(SetupUrl))
+                {
+                    var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                    redirect.Headers.Location = new Uri(cdnUrl);
+                    return Task.FromResult(redirect);
+                }
+
+                if (request.RequestUri == new Uri(cdnUrl))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(payload),
+                    });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            });
+
+            using var downloader = new UpdateDownloader(new UpdateCheckOptions(), handler);
+            var result = downloader.DownloadAsync(Asset(), ChecksumAsset(hash), directory, null,
+                CancellationToken.None).GetAwaiter().GetResult();
+
+            Assert.True(result.Success);
+            Assert.Equal(hash, result.ActualHash);
         }
         finally
         {

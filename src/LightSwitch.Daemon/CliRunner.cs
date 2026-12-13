@@ -1,23 +1,19 @@
-using System.IO;
 using LightSwitch.Core;
 
-namespace LightSwitch.App;
+namespace LightSwitch.Daemon;
 
-/// <summary>Executes the one-shot commands without starting WinUI at all.</summary>
+/// <summary>Executes one-shot CLI commands or forwards them to the running daemon.</summary>
 internal static class CliRunner
 {
-    private const string TrayWindowClass = "LightSwitch.TrayHost";
-
     public static bool TryForward(CommandLine command)
     {
-        // Startup changes belong to the on-disk configuration, not to the
-        // running tray instance, so they are always executed here.
+        // Startup changes belong to the on-disk configuration and HKCU Run entry.
         if (command.StartupPreference is not null)
         {
             return false;
         }
 
-        var hwnd = NativeMethods.FindWindowW(TrayWindowClass, null);
+        var hwnd = NativeMethods.FindWindowW(TrayHost.WindowClassName, null);
         if (hwnd == IntPtr.Zero)
         {
             return false;
@@ -35,9 +31,14 @@ internal static class CliRunner
 
     public static void SignalShow()
     {
-        var hwnd = NativeMethods.FindWindowW(TrayWindowClass, null);
+        var hwnd = NativeMethods.FindWindowW(TrayHost.WindowClassName, null);
         if (hwnd != IntPtr.Zero)
         {
+            if (NativeMethods.GetWindowThreadProcessId(hwnd, out var daemonPid) != 0 && daemonPid != 0)
+            {
+                NativeMethods.AllowSetForegroundWindow(daemonPid);
+            }
+
             NativeMethods.PostMessageW(hwnd, NativeMethods.MsgShow, IntPtr.Zero, IntPtr.Zero);
         }
     }
@@ -46,7 +47,7 @@ internal static class CliRunner
     {
         try
         {
-            Log.Initialize(AppPaths.LogPath);
+            Log.Initialize(AppPaths.LogPath, "CLI");
             var settingsService = new SettingsService();
             var settings = settingsService.Load();
 

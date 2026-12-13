@@ -37,11 +37,15 @@ jobs:
 
       - name: Resolve version
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            $version = '${{ inputs.version }}'
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $version = $env:INPUT_VERSION
           } else {
-            $version = '${{ github.ref_name }}'
+            $version = $env:REF_NAME
           }
           $version = $version.Trim() -replace '^[vV]', ''
           if ($version -notmatch '^\d+\.\d+\.\d+$') {
@@ -84,8 +88,9 @@ jobs:
           $version = $env:VERSION
           $publish = 'artifacts/LightSwitch-win-x64'
           $zip = "artifacts/LightSwitch-$version-portable.zip"
-          if (-not (Test-Path (Join-Path $publish 'LightSwitch.exe'))) {
-            throw "Publish output not found: $publish"
+          if (-not (Test-Path (Join-Path $publish 'LightSwitch.exe')) -or
+              -not (Test-Path (Join-Path $publish 'LightSwitch.Settings.exe'))) {
+            throw "Publish output incomplete: $publish"
           }
           Remove-Item $zip -Force -ErrorAction SilentlyContinue
           Compress-Archive -Path (Join-Path $publish '*') -DestinationPath $zip -CompressionLevel Optimal

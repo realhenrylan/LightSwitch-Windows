@@ -9,7 +9,7 @@ namespace LightSwitch.Core;
 /// dedicated background thread. The one-minute timer is still the safety net;
 /// this watcher only makes the reaction immediate.
 /// </summary>
-public sealed class NightLightWatcher : IDisposable
+public sealed partial class NightLightWatcher : IDisposable
 {
     private const int RegNotifyChangeLastSet = 0x00000004;
 
@@ -134,8 +134,8 @@ public sealed class NightLightWatcher : IDisposable
         Changed = null;
     }
 
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern int RegNotifyChangeKeyValue(
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    private static partial int RegNotifyChangeKeyValue(
         SafeRegistryHandle hKey,
         [MarshalAs(UnmanagedType.Bool)] bool bWatchSubtree,
         int dwNotifyFilter,

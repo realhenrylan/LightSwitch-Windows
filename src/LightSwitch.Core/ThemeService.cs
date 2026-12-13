@@ -7,7 +7,7 @@ namespace LightSwitch.Core;
 /// Writes the same HKCU values the Windows Settings app uses and broadcasts the
 /// messages Explorer / DWM listen to. Uses only documented registry values.
 /// </summary>
-public sealed class ThemeService : IThemeService
+public sealed partial class ThemeService : IThemeService
 {
     public const string PersonalizePath = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     private const string SystemValue = "SystemUsesLightTheme";
@@ -156,8 +156,8 @@ public sealed class ThemeService : IThemeService
         }
     }
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr SendMessageTimeout(
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr SendMessageTimeout(
         IntPtr hWnd,
         uint msg,
         IntPtr wParam,
@@ -166,8 +166,8 @@ public sealed class ThemeService : IThemeService
         uint timeout,
         out IntPtr result);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr SendMessageTimeout(
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+    private static partial IntPtr SendMessageTimeout(
         IntPtr hWnd,
         uint msg,
         IntPtr wParam,

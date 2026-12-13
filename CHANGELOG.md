@@ -1,5 +1,40 @@
 # 变更日志
 
+## [v2.2.0] — 2026-12-13
+
+### ⚡ 双进程架构拆分（Native AOT 守护进程 + 按需 WinUI 3 设置端）
+
+- **新建 `src/LightSwitch.Daemon`（`LightSwitch.exe`）** — 基于纯 Win32 STA 消息循环（`GetMessageW` / `Win32Dispatcher` / Win32 `SetTimer`），独占 `AppearanceEngine`、`SettingsService`、`ThemeService`、`WallpaperService`、`NightLightService`、`NightLightWatcher`、`StartupService`、`TrayHost`（`[UnmanagedCallersOnly]` 窗口过程与安全 P/Invoke）及一次性 `CliRunner`；守护进程保持零联网与零 HTTP/TLS 依赖，发布时启用 `PublishAot=true`。
+- **改造 `src/LightSwitch.App`（`LightSwitch.Settings.exe`）** — 改为仅按需运行的 WinUI 3 设置与更新客户端，通过 `SettingsHostClient` 与守护进程通信；保留 `UpdateService`（打开设置窗口时按 `checkForUpdates` 与 24 小时节流自动检查更新）。独立互斥体 `Local\LightSwitch.Settings.SingleInstance`，直接双击时若守护进程未运行会自动拉起 `LightSwitch.exe --hidden`。
+- **窗口退出与最小化策略** — 关闭前先 `FlushPendingCommitAsync()` 确保 400 ms 防抖修改落盘；`CloseToTray = true` 时退出 `LightSwitch.Settings.exe` 释放全部 UI 内存（下载更新中会弹出确认/隐藏提示），`CloseToTray = false` 时发送 `exit_daemon` RPC 一并退出；`MinimizeToTray = true` 时平时直接退出释放内存，若正在下载更新则临时改为隐藏，待下载结束或取消后恢复。
+- **共享 Named Pipe IPC 协议** — 在 `LightSwitch.Core` 中实现基于 `PipeOptions.CurrentUserOnly` 与会话隔离管道名（`LightSwitch.Ipc.S<SessionId>`）的 NDJSON 双向通信，支持 `get_snapshot`、`save_settings`、`manual_apply`、`restore_auto`、`preview_wallpaper`、`exit_daemon` 请求及 `state_updated`、`activate_window`、`daemon_exiting` 推送。
+
+### 🔧 `LightSwitch.Core` Native AOT 兼容改造
+
+- **移除 WinRT TFM 依赖** — `LightSwitch.Core.csproj` 调整为 `net10.0-windows` 并开启 `<IsAotCompatible>true</IsAotCompatible>`。
+- **AOT 兼容 COM 与 P/Invoke** — `WallpaperService` 使用 `CoInitializeEx`（处理 `RPC_E_CHANGED_MODE`）+ `CoCreateInstance` + `[GeneratedComInterface]` + `StrategyBasedComWrappers` 替换 `[ComImport]` 与 `Activator.CreateInstance`，并将核心 P/Invoke 迁移至 `[LibraryImport]`。
+- **Source Generator JSON** — 新增 `LightSwitchJsonContext`，重构 `SettingsService` 与 `UpdateStateStore` 消除反射序列化，完整保留不区分大小写、注释/尾随逗号、缩进、`UnsafeRelaxedJsonEscaping`、枚举字符串及 `sunrise_offset` / `sunset_offset` 兼容。
+- **显式双可执行路径与跨进程日志** — `AppPaths` 区分 `DaemonExecutablePath` 与 `SettingsExecutablePath`，`StartupService` 固定写入 `LightSwitch.exe --startup`；`Log` 新增 `Local\LightSwitch.Log` 跨进程互斥体（200 ms 超时）与 `[Daemon]` / `[Settings]` 进程标签。
+
+### 📦 构建、打包与产物减重
+
+- **构建与安装脚本适配** — 更新 `tools/bundle-dotnet-runtime.ps1`（支持 `-AppName LightSwitch.Settings`）、`build.ps1`（自动将 VS Installer 目录加入 `PATH` 以兼容 VS 2026 Build Tools 下 `ILCompiler` 调用 `vcvarsall.bat` / `vswhere.exe`）、`tools/build-installer.ps1`、`installer/LightSwitch.iss` 与 `.github/workflows/release.yml`，校验并启停双进程。
+- **产物裁剪与图标压缩** — `build.ps1 -Publish` 裁剪 82 个非中英文 WinAppSDK 语言目录（保留 `zh-CN` / `zh-TW` / `zh-Hans` / `zh-Hant` / `en-US` / `en-GB`），发布目录由 462 文件缩减至 299 文件（171.5 MB，原生 `LightSwitch.exe` 为 3.97 MB，安装包 45.1 MB）；将 `src/LightSwitch.App/Assets/app.png` 无损优化至 512×512 RGBA PNG（由 1,595,689 字节降至 241,694 字节）。
+- **实测内存** — 在剥离 `DOTNET_ROOT` 的 Windows 11 环境下，`--startup` 静默托盘常驻 **24.2 MB 工作集 / 5.1 MB 私有内存 / 9 线程**；打开 `LightSwitch.Settings.exe` 后关闭或最小化到托盘，设置进程彻底退出，常驻回落至 **25.0 MB 工作集 / 5.4 MB 私有内存 / 10 线程**（较 v2.1.1 日常私有内存下降 >90%）。
+
+### 🛡️ 安全加固与代码精简
+
+- **Named Pipe IPC 边界限制** — `IpcServer` / `IpcClient` 引入 256 KB 单帧上限（`BoundedLineReader`）并限制最大并发管道实例数为 8，防止异常同用户客户端构造超长帧或耗尽管道实例。
+- **更新下载重定向与响应校验** — `UpdateDownloader` 关闭隐式自动重定向并逐跳校验重定向目标域名（仅允许 HTTPS `github.com` / `*.githubusercontent.com`，最多 5 跳）；`GitHubReleaseClient` 增加 4 MB 响应体上限。
+- **进程启动与 CI 硬化** — `SettingsHostClient` 使用完整系统路径 `explorer.exe` + `ArgumentList` 替代引号拼接命令行，启动下载的安装程序前校验规范路径位于 `%LOCALAPPDATA%\LightSwitch\updates\` 且扩展名为 `.exe`；`.github/workflows/release.yml` 改为通过 `env:` 传递版本与分支变量，避免表达式注入。
+- **死代码与句柄清理** — 移除 `Core` / `Daemon` / `App` 中未使用的常量、方法与重复互斥体名定义，统一 `IconFactory` 共享图标句柄生命周期并确保子进程与 `HttpClient` 正确释放。
+
+### 🧪 测试
+
+- **新增 16 个测试（共 100/100 通过）** — 覆盖 Source-Gen JSON 往返与旧字段兼容、Named Pipe IPC 双向 RPC / 并发事件推送 / 超大帧拒绝、跨真实多进程 `Log` 互斥体写入、AOT COM `WallpaperService.GetSnapshot()`、更新重定向域名白名单 / 超大响应拒绝及双进程保存/退出生命周期。
+
+---
+
 ## [v2.1.1] — 2026-11-06
 
 ### 🐞 启动修复

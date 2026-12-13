@@ -25,8 +25,8 @@ LightSwitch is a Windows desktop appearance switcher. It changes between light a
 - **Matching wallpapers** for light and dark appearances, applied to every display with a choice of six fit modes.
 - **Manual switching** from the main window, system tray, or `Ctrl+Alt+Shift+D`. Fixed-hours and sunrise/sunset schedules resume at the next switching time.
 - **Desktop integration** with launch at sign-in, close or minimize to tray, and command-line controls.
-- **In-app updates** that check GitHub Releases in the background at startup or on demand from About & updates. Installed and portable builds get the matching download, verified by SHA256 before you confirm the install or replacement.
-- **Native interface** built with WinUI 3 and Fluent Design, adapting to light and dark themes and using Mica on Windows 11.
+- **In-app updates** that check GitHub Releases in the background when the settings window opens or on demand from About & updates. Installed and portable builds get the matching download, verified by SHA256 before you confirm the install or replacement; the background daemon itself makes zero network requests.
+- **Lightweight dual-process design**: `LightSwitch.exe` (Native AOT background daemon) handles the tray icon, global hotkey, scheduling, themes, and wallpapers, while `LightSwitch.Settings.exe` (WinUI 3 + Fluent Design with Mica on Windows 11) launches on demand and exits to release UI memory when closed or minimized to tray.
 
 ## Installation
 
@@ -68,13 +68,13 @@ The same light and dark wallpaper pair is applied to all displays. LightSwitch u
 
 ### Tray and shortcut
 
-By default, closing or minimizing the window hides LightSwitch in the system tray. Select the tray icon to reopen settings, or use its context menu to switch appearance, control automatic scheduling, or exit.
+When Close to tray or Minimize to tray is enabled, closing or minimizing the settings window exits `LightSwitch.Settings.exe` to release all UI memory while keeping `LightSwitch.exe` in the system tray (if an update download is in progress, minimizing temporarily hides the window instead until the download finishes or is canceled). Select the tray icon to reopen settings, or use its context menu to switch appearance, control automatic scheduling, or exit.
 
 The global shortcut is **`Ctrl+Alt+Shift+D`** and can be disabled under General (通用). Launch at sign-in, close to tray, and minimize to tray can be adjusted there as well.
 
 ### Check for updates
 
-About & updates (关于与更新), below General, shows the current version and installation mode and provides a Check for updates (检查更新) button. The app checks once in the background at startup; turn off the 启动时自动检查更新 toggle to disable it. Automatic checks run at most once every 24 hours, while a manual check always starts immediately.
+About & updates (关于与更新), below General, shows the current version and installation mode and provides a Check for updates (检查更新) button. The settings window checks once in the background when opened; turn off the 启动时自动检查更新 toggle to disable it. Automatic checks run at most once every 24 hours, while a manual check always starts immediately. The background `LightSwitch.exe` daemon performs no network requests.
 
 When a new version is available, the panel shows its version, release notes, and Download update (下载更新) / Remind me later (稍后提醒). Only the latest stable GitHub release is considered; drafts and pre-releases are ignored.
 
@@ -125,7 +125,7 @@ Use [config.example.json](config.example.json) as a reference. Restart the app a
 | `runAtStartup` | Launch at sign-in. |
 | `minimizeToTray` / `closeToTray` | Hide to the tray when minimizing or closing the window. |
 | `hotkeyEnabled` | Enable the global shortcut. |
-| `checkForUpdates` | Check for updates in the background at startup; defaults to `true`. Manual checks are always available. |
+| `checkForUpdates` | Check for updates in the background when the settings window opens; defaults to `true`. Manual checks are always available. |
 
 When upgrading from v1, the app attempts to import an old `config.json` from the executable directory if no configuration exists at the new location. Uninstallation keeps user settings and logs by default; the uninstall wizard offers an option to remove them.
 
@@ -139,17 +139,19 @@ When upgrading from v1, the app attempts to import an old `config.json` from the
 
 ## Resource usage
 
-The following reference measurements were taken from a Release build on Windows 11 with an Intel i5-14490F. Actual usage varies by device and activity.
+The following reference measurements were taken from a dual-process Release build (Native AOT daemon + on-demand WinUI 3 settings UI, with `DOTNET_ROOT` stripped) on Windows 11 with an Intel i5-14490F. Actual figures vary by machine and usage.
 
-| Scenario | Working set | Private memory |
-| --- | ---: | ---: |
-| Silent tray startup, main window not yet opened | 91.9 MB | 65.0 MB |
-| Main window open | 148–149 MB | About 100 MB |
-| Hidden to tray after opening the main window | About 146–149 MB | — |
+| Scenario | Running processes | Working set | Private memory | Threads |
+| --- | --- | ---: | ---: | ---: |
+| Silent tray startup (`--startup`) | `LightSwitch.exe` | 24.2 MB | **5.1 MB** | 9 |
+| Settings window open | `LightSwitch.exe` + `LightSwitch.Settings.exe` | 25.0 + 183.6 MB | 5.4 + 116.3 MB | 10 + 60 |
+| Closed or minimized to tray | `LightSwitch.exe` only (settings exited) | 25.0 MB | **5.4 MB** | 10 |
+
+Compared with the single-process v2.1.1 baseline (91.9 MB working set / 65.0 MB private memory in tray, staying at 146–149 MB after hiding the window), idle private memory drops by over **90%**. The self-contained publish folder is 299 files / 171.5 MB (with the native `LightSwitch.exe` daemon at 3.97 MB), and the installer is 45.1 MB.
 
 ## Build from source
 
-Building requires Windows x64, the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), and access to NuGet packages. Building the installer also requires [Inno Setup 6.5 or later](https://jrsoftware.org/isdl.php).
+Building requires Windows x64, the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), and access to NuGet packages. Publishing the Native AOT daemon with `-Publish` also requires Visual Studio C++ Build Tools (MSVC linker), and building the installer requires [Inno Setup 6.5 or later](https://jrsoftware.org/isdl.php).
 
 ```powershell
 git clone https://github.com/realhenrylan/LightSwitch-Windows.git
@@ -157,19 +159,20 @@ cd LightSwitch-Windows
 
 .\build.ps1                         # Build Release
 .\build.ps1 -Test                   # Build and run tests
-.\build.ps1 -Publish                # Publish a self-contained build
+.\build.ps1 -Publish                # Publish a self-contained dual-process build
 .\build.ps1 -Publish -Installer     # Publish and build the installer
-.\build.ps1 -Publish -FrameworkDependent  # Publish a framework-dependent build
+.\build.ps1 -Publish -FrameworkDependent  # Publish a framework-dependent settings build
 ```
 
-The self-contained build is written to `artifacts\LightSwitch-win-x64\` by default. The framework-dependent build requires the .NET 10 Desktop Runtime on the target computer. See [installer/README.md](installer/README.md) for installer build options.
+The self-contained build is written to `artifacts\LightSwitch-win-x64\` (containing `LightSwitch.exe` and `LightSwitch.Settings.exe`) by default. The framework-dependent build requires the .NET 10 Desktop Runtime on the target computer for the settings window (`LightSwitch.exe` remains Native AOT). See [installer/README.md](installer/README.md) for installer build options.
 
 ## Project structure
 
 ```text
-src/LightSwitch.App/       WinUI 3 interface, tray, and command line
-src/LightSwitch.Core/      Scheduling, theme, wallpaper, settings, and update-check logic
-tests/LightSwitch.Tests/   Core logic tests
+src/LightSwitch.Daemon/    Native AOT background daemon (LightSwitch.exe): tray, hotkey, scheduler, CLI
+src/LightSwitch.App/       WinUI 3 settings & updater UI (LightSwitch.Settings.exe): on-demand, Named Pipe IPC
+src/LightSwitch.Core/      AOT-compatible core logic, IPC protocol, COM wallpaper, theme, settings, updater
+tests/LightSwitch.Tests/   Core logic, AOT serialization, IPC, and cross-process logging tests
 installer/                 Windows installer
 legacy/                    Archived v1 C++ version
 ```

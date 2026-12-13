@@ -1,22 +1,16 @@
-namespace LightSwitch.App;
+namespace LightSwitch.Daemon;
 
-/// <summary>Parses the small command-line surface kept from the C++ build.</summary>
+/// <summary>Parses the command-line surface for LightSwitch.exe.</summary>
 public sealed record CommandLine(
     bool Toggle,
     bool Light,
     bool Dark,
-    bool Startup,
     bool Hidden,
     bool EnableStartup,
     bool DisableStartup)
 {
     public bool IsOneShot => Toggle || Light || Dark || EnableStartup || DisableStartup;
 
-    /// <summary>
-    /// True/false when the caller wants to change the sign-in setting, null for
-    /// the normal theme commands. The installer uses the two startup switches
-    /// so the registry entry and config.json stay in sync.
-    /// </summary>
     public bool? StartupPreference
     {
         get
@@ -40,7 +34,6 @@ public sealed record CommandLine(
         var toggle = false;
         var light = false;
         var dark = false;
-        var startup = false;
         var hidden = false;
         var enableStartup = false;
         var disableStartup = false;
@@ -73,9 +66,6 @@ public sealed record CommandLine(
 
                     break;
                 case "--startup":
-                    startup = true;
-                    hidden = true;
-                    break;
                 case "--hidden":
                 case "--tray":
                     hidden = true;
@@ -91,6 +81,6 @@ public sealed record CommandLine(
             }
         }
 
-        return new CommandLine(toggle, light, dark, startup, hidden, enableStartup, disableStartup);
+        return new CommandLine(toggle, light, dark, hidden, enableStartup, disableStartup);
     }
 }

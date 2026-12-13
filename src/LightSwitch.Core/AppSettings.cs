@@ -70,12 +70,6 @@ public sealed class AppSettings
     [JsonPropertyName("checkForUpdates")]
     public bool CheckForUpdates { get; set; } = true;
 
-    [JsonIgnore]
-    public bool HasLightWallpaper => !string.IsNullOrWhiteSpace(LightWallpaper);
-
-    [JsonIgnore]
-    public bool HasDarkWallpaper => !string.IsNullOrWhiteSpace(DarkWallpaper);
-
     public AppSettings Clone() => new()
     {
         ScheduleMode = ScheduleMode,

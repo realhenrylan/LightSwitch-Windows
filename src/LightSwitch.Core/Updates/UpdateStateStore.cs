@@ -1,7 +1,7 @@
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using LightSwitch.Core.Serialization;
 
 namespace LightSwitch.Core.Updates;
 
@@ -28,15 +28,6 @@ public sealed class UpdateState
 /// </summary>
 public sealed class UpdateStateStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        AllowTrailingCommas = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        WriteIndented = true,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-    };
-
     public UpdateStateStore(string? statePath = null)
     {
         StatePath = statePath ?? AppPaths.UpdateStatePath;
@@ -54,7 +45,8 @@ public sealed class UpdateStateStore
         try
         {
             var json = File.ReadAllText(StatePath, Encoding.UTF8);
-            return JsonSerializer.Deserialize<UpdateState>(json, JsonOptions) ?? new UpdateState();
+            return JsonSerializer.Deserialize(json, LightSwitchJsonContext.IndentedFile.UpdateState)
+                   ?? new UpdateState();
         }
         catch (Exception ex)
         {
@@ -71,7 +63,7 @@ public sealed class UpdateStateStore
             Directory.CreateDirectory(directory);
         }
 
-        var json = JsonSerializer.Serialize(state, JsonOptions);
+        var json = JsonSerializer.Serialize(state, LightSwitchJsonContext.IndentedFile.UpdateState);
         var temp = StatePath + ".tmp";
         try
         {

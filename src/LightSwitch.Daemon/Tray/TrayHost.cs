@@ -1,27 +1,32 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using LightSwitch.Core;
 
-namespace LightSwitch.App;
+namespace LightSwitch.Daemon;
 
 /// <summary>
-/// A hidden top-level window that owns the notification-area icon and the
-/// global hotkey. It also receives the single-instance activation messages.
+/// A hidden top-level Win32 window that owns the notification-area icon,
+/// the global hotkey, Win32 timers, and single-instance / CLI messages.
 /// </summary>
-internal sealed class TrayHost : IDisposable
+internal sealed unsafe class TrayHost : IDisposable
 {
-    private const string WindowClassName = "LightSwitch.TrayHost";
+    public const string WindowClassName = "LightSwitch.TrayHost";
     private const int TrayIconId = 1;
     private const int HotkeyId = 0x4C53;
+    private static readonly UIntPtr EvalTimerId = 1;
+    private static readonly UIntPtr DebounceTimerId = 2;
 
     private static TrayHost? s_instance;
-    private static NativeMethods.WndProcDelegate? s_wndProc;
     private static uint s_taskbarCreatedMessage;
 
     private IntPtr _hwnd;
     private IntPtr _icon;
+    private bool _ownsIcon;
     private NativeMethods.NOTIFYICONDATAW _data;
     private string _tooltip = "LightSwitch";
     private bool _disposed;
+
+    public IntPtr Hwnd => _hwnd;
 
     public bool AutoEnabled { get; set; }
 
@@ -41,6 +46,12 @@ internal sealed class TrayHost : IDisposable
 
     public event Action? SystemChanged;
 
+    public event Action? EvalTimerTick;
+
+    public event Action? SystemDebounceTick;
+
+    public event Action? DispatchRequested;
+
     public void Create(string tooltip)
     {
         if (_hwnd != IntPtr.Zero)
@@ -51,21 +62,23 @@ internal sealed class TrayHost : IDisposable
 
         _tooltip = tooltip;
         s_instance = this;
-        s_wndProc = StaticWndProc;
 
         var hInstance = NativeMethods.GetModuleHandleW(null);
-        var windowClass = new NativeMethods.WNDCLASSEXW
+        fixed (char* classNamePtr = WindowClassName)
         {
-            cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEXW>(),
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(s_wndProc),
-            hInstance = hInstance,
-            lpszClassName = WindowClassName,
-        };
+            var windowClass = new NativeMethods.WNDCLASSEXW
+            {
+                cbSize = (uint)sizeof(NativeMethods.WNDCLASSEXW),
+                lpfnWndProc = &StaticWndProc,
+                hInstance = hInstance,
+                lpszClassName = classNamePtr,
+            };
 
-        var atom = NativeMethods.RegisterClassExW(ref windowClass);
-        if (atom == 0 && Marshal.GetLastWin32Error() != 1410)
-        {
-            Log.Warn($"RegisterClassEx failed: {Marshal.GetLastWin32Error()}");
+            var atom = NativeMethods.RegisterClassExW(in windowClass);
+            if (atom == 0 && Marshal.GetLastWin32Error() != 1410)
+            {
+                Log.Warn($"RegisterClassEx failed: {Marshal.GetLastWin32Error()}");
+            }
         }
 
         _hwnd = NativeMethods.CreateWindowExW(
@@ -90,8 +103,34 @@ internal sealed class TrayHost : IDisposable
         }
 
         s_taskbarCreatedMessage = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
-        _icon = IconFactory.LoadAppIcon();
+        (_icon, _ownsIcon) = IconFactory.LoadAppIcon();
         AddIcon();
+    }
+
+    public void StartPeriodicTimer(uint intervalMs = 30_000)
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            NativeMethods.SetTimer(_hwnd, EvalTimerId, intervalMs, IntPtr.Zero);
+        }
+    }
+
+    public void ScheduleSystemDebounce(uint delayMs = 500)
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            // SetTimer with an existing ID resets the timer cleanly.
+            NativeMethods.SetTimer(_hwnd, DebounceTimerId, delayMs, IntPtr.Zero);
+        }
+    }
+
+    public void StopTimers()
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            NativeMethods.KillTimer(_hwnd, EvalTimerId);
+            NativeMethods.KillTimer(_hwnd, DebounceTimerId);
+        }
     }
 
     public void UpdateTooltip(string tooltip)
@@ -102,7 +141,11 @@ internal sealed class TrayHost : IDisposable
             return;
         }
 
-        _data.szTip = _tooltip;
+        fixed (char* tipPtr = _data.szTip)
+        {
+            NativeMethods.WriteFixedString(tipPtr, 128, _tooltip);
+        }
+
         _data.uFlags = NativeMethods.NIF_TIP;
         NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref _data);
     }
@@ -141,18 +184,18 @@ internal sealed class TrayHost : IDisposable
 
     private void AddIcon()
     {
-        _data = new NativeMethods.NOTIFYICONDATAW
+        var data = new NativeMethods.NOTIFYICONDATAW
         {
-            cbSize = Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
+            cbSize = sizeof(NativeMethods.NOTIFYICONDATAW),
             hWnd = _hwnd,
             uID = TrayIconId,
             uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
             uCallbackMessage = NativeMethods.MsgTrayCallback,
             hIcon = _icon,
-            szTip = Truncate(_tooltip, 127),
-            szInfo = string.Empty,
-            szInfoTitle = string.Empty,
         };
+
+        NativeMethods.WriteFixedString(data.szTip, 128, Truncate(_tooltip, 127));
+        _data = data;
 
         if (!NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_ADD, ref _data))
         {
@@ -164,6 +207,7 @@ internal sealed class TrayHost : IDisposable
         NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_SETVERSION, ref _data);
     }
 
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static IntPtr StaticWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
         try
@@ -210,6 +254,12 @@ internal sealed class TrayHost : IDisposable
 
         switch (msg)
         {
+            case NativeMethods.MsgDispatch:
+                DispatchRequested?.Invoke();
+                return IntPtr.Zero;
+            case NativeMethods.MsgExit:
+                ExitRequested?.Invoke();
+                return IntPtr.Zero;
             case NativeMethods.MsgShow:
                 ShowRequested?.Invoke();
                 return IntPtr.Zero;
@@ -222,6 +272,21 @@ internal sealed class TrayHost : IDisposable
             case NativeMethods.MsgApplyDark:
                 DarkRequested?.Invoke();
                 return IntPtr.Zero;
+            case NativeMethods.WM_TIMER:
+            {
+                var timerId = (UIntPtr)(ulong)wParam.ToInt64();
+                if (timerId == EvalTimerId)
+                {
+                    EvalTimerTick?.Invoke();
+                }
+                else if (timerId == DebounceTimerId)
+                {
+                    NativeMethods.KillTimer(hWnd, DebounceTimerId);
+                    SystemDebounceTick?.Invoke();
+                }
+
+                return IntPtr.Zero;
+            }
             case NativeMethods.WM_HOTKEY:
                 ToggleThemeRequested?.Invoke();
                 return IntPtr.Zero;
@@ -247,7 +312,7 @@ internal sealed class TrayHost : IDisposable
 
                 return IntPtr.Zero;
             case NativeMethods.WM_CLOSE:
-                // The tray window is the app's anchor; never let a stray close kill it.
+                // The tray window is the daemon's anchor; never let a stray close kill it.
                 return IntPtr.Zero;
         }
 
@@ -331,6 +396,7 @@ internal sealed class TrayHost : IDisposable
 
         if (_hwnd != IntPtr.Zero)
         {
+            StopTimers();
             if (_icon != IntPtr.Zero)
             {
                 NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_DELETE, ref _data);
@@ -343,8 +409,13 @@ internal sealed class TrayHost : IDisposable
 
         if (_icon != IntPtr.Zero)
         {
-            NativeMethods.DestroyIcon(_icon);
+            if (_ownsIcon)
+            {
+                NativeMethods.DestroyIcon(_icon);
+            }
+
             _icon = IntPtr.Zero;
+            _ownsIcon = false;
         }
 
         s_instance = null;
@@ -355,5 +426,8 @@ internal sealed class TrayHost : IDisposable
         AutoToggleRequested = null;
         ExitRequested = null;
         SystemChanged = null;
+        EvalTimerTick = null;
+        SystemDebounceTick = null;
+        DispatchRequested = null;
     }
 }

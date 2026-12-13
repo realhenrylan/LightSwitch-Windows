@@ -226,19 +226,6 @@ public sealed class AppearanceEngine
         FlushReentrant();
     }
 
-    /// <summary>Recomputes the snapshot without changing anything.</summary>
-    public void Refresh()
-    {
-        EngineState state;
-        lock (_gate)
-        {
-            state = BuildState(_clock.Now);
-            _state = state;
-        }
-
-        PublishIfChanged(state);
-    }
-
     private EngineState EvaluateLocked(EvaluationTrigger trigger)
     {
         var now = _clock.Now;

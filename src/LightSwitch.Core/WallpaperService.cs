@@ -1,5 +1,6 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.Runtime.InteropServices.Marshalling;
 using Microsoft.Win32;
 
 namespace LightSwitch.Core;
@@ -7,16 +8,25 @@ namespace LightSwitch.Core;
 /// <summary>
 /// Applies one global wallpaper to every monitor through the documented
 /// IDesktopWallpaper shell COM API, with a SystemParametersInfo fallback.
+/// Uses source-generated COM interop so it works under Native AOT.
 /// </summary>
-public sealed class WallpaperService : IWallpaperService
+public sealed partial class WallpaperService : IWallpaperService
 {
     private static readonly Guid DesktopWallpaperClsid = new("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD");
+    private static readonly Guid DesktopWallpaperIid = new("B92B56A9-8B55-4E14-9A89-0199BBB6F93B");
 
     private const uint SpiSetDesktopWallpaper = 0x0014;
     private const uint SpiGetDesktopWallpaper = 0x0073;
     private const uint SpifUpdateIniFile = 0x01;
     private const uint SpifSendWinIniChange = 0x02;
     private const string DesktopKeyPath = @"Control Panel\Desktop";
+
+    private const uint CoinitApartmentThreaded = 0x2;
+    private const uint CoinitDisableOle1Dde = 0x4;
+    private const int SOk = 0;
+    private const int SFalse = 1;
+    private const int RpcEChangedMode = unchecked((int)0x80010106);
+    private const uint ClsctxAll = 0x17;
 
     public WallpaperSnapshot GetSnapshot()
     {
@@ -153,7 +163,7 @@ public sealed class WallpaperService : IWallpaperService
                 key?.SetValue("TileWallpaper", tile, RegistryValueKind.String);
             }
 
-            if (!SystemParametersInfo(SpiSetDesktopWallpaper, 0, path,
+            if (!SystemParametersInfoSet(SpiSetDesktopWallpaper, 0, path,
                     SpifUpdateIniFile | SpifSendWinIniChange))
             {
                 var error = Marshal.GetLastWin32Error();
@@ -179,19 +189,37 @@ public sealed class WallpaperService : IWallpaperService
         _ => ("10", "0"),
     };
 
-    private static string? GetGlobalWallpaper()
+    private static unsafe string? GetGlobalWallpaper()
     {
+        const int bufferLength = 32768;
+        var buffer = ArrayPool<char>.Shared.Rent(bufferLength);
         try
         {
-            var buffer = new StringBuilder(32768);
-            if (SystemParametersInfo(SpiGetDesktopWallpaper, (uint)buffer.Capacity, buffer, 0) && buffer.Length > 0)
+            Array.Clear(buffer, 0, bufferLength);
+            fixed (char* ptr = buffer)
             {
-                return buffer.ToString();
+                if (SystemParametersInfoGet(SpiGetDesktopWallpaper, bufferLength, ptr, 0))
+                {
+                    var len = buffer.AsSpan(0, bufferLength).IndexOf('\0');
+                    if (len < 0)
+                    {
+                        len = bufferLength;
+                    }
+
+                    if (len > 0)
+                    {
+                        return new string(buffer, 0, len);
+                    }
+                }
             }
         }
         catch
         {
             // Ignore.
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer);
         }
 
         return null;
@@ -220,31 +248,42 @@ public sealed class WallpaperService : IWallpaperService
         return string.Equals(NormalizePath(left), right, StringComparison.OrdinalIgnoreCase);
     }
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+    private static partial bool SystemParametersInfoSet(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
+    private static unsafe partial bool SystemParametersInfoGet(uint uiAction, uint uiParam, char* pvParam, uint fWinIni);
 
-    [ComImport]
+    [LibraryImport("ole32.dll")]
+    private static partial int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+    [LibraryImport("ole32.dll")]
+    private static partial void CoUninitialize();
+
+    [LibraryImport("ole32.dll")]
+    private static partial int CoCreateInstance(
+        in Guid rclsid,
+        IntPtr pUnkOuter,
+        uint dwClsContext,
+        in Guid riid,
+        out IntPtr ppv);
+
+    [GeneratedComInterface(StringMarshalling = StringMarshalling.Utf16)]
     [Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDesktopWallpaper
+    internal partial interface IDesktopWallpaper
     {
-        void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string? monitorId,
-            [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
+        void SetWallpaper(string? monitorId, string wallpaper);
 
-        [return: MarshalAs(UnmanagedType.LPWStr)]
-        string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string? monitorId);
+        string GetWallpaper(string? monitorId);
 
-        [return: MarshalAs(UnmanagedType.LPWStr)]
         string GetMonitorDevicePathAt(uint monitorIndex);
 
         uint GetMonitorDevicePathCount();
 
-        NativeRect GetMonitorRect([MarshalAs(UnmanagedType.LPWStr)] string monitorId);
+        NativeRect GetMonitorRect(string monitorId);
 
         void SetBackgroundColor(uint color);
 
@@ -258,7 +297,7 @@ public sealed class WallpaperService : IWallpaperService
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeRect
+    internal struct NativeRect
     {
         public int Left;
         public int Top;
@@ -268,47 +307,90 @@ public sealed class WallpaperService : IWallpaperService
 
     private sealed class DesktopWallpaperSession : IDisposable
     {
-        private object? _com;
+        private static readonly StrategyBasedComWrappers ComWrappers = new();
+        private ComObject? _com;
+        private readonly bool _shouldUninitialize;
 
-        private DesktopWallpaperSession(object com, IDesktopWallpaper api)
+        private DesktopWallpaperSession(ComObject com, IDesktopWallpaper api, bool shouldUninitialize)
         {
             _com = com;
             Api = api;
+            _shouldUninitialize = shouldUninitialize;
         }
 
         public IDesktopWallpaper Api { get; }
 
         public static DesktopWallpaperSession Create()
         {
-            var type = Type.GetTypeFromCLSID(DesktopWallpaperClsid, throwOnError: true);
-            var com = Activator.CreateInstance(type!);
-            if (com is not IDesktopWallpaper api)
+            var hrInit = CoInitializeEx(IntPtr.Zero, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+            var shouldUninitialize = hrInit is SOk or SFalse;
+            if (hrInit < 0 && hrInit != RpcEChangedMode)
             {
-                if (com is not null && Marshal.IsComObject(com))
-                {
-                    Marshal.FinalReleaseComObject(com);
-                }
-
-                throw new InvalidCastException("无法创建 IDesktopWallpaper COM 对象。");
+                Marshal.ThrowExceptionForHR(hrInit);
             }
 
-            return new DesktopWallpaperSession(com, api);
+            var punk = IntPtr.Zero;
+            try
+            {
+                var hrCreate = CoCreateInstance(
+                    in DesktopWallpaperClsid,
+                    IntPtr.Zero,
+                    ClsctxAll,
+                    in DesktopWallpaperIid,
+                    out punk);
+                Marshal.ThrowExceptionForHR(hrCreate);
+
+                var obj = ComWrappers.GetOrCreateObjectForComInstance(punk, CreateObjectFlags.UniqueInstance);
+                Marshal.Release(punk);
+                punk = IntPtr.Zero;
+
+                if (obj is not ComObject com || obj is not IDesktopWallpaper api)
+                {
+                    if (obj is ComObject orphan)
+                    {
+                        orphan.FinalRelease();
+                    }
+
+                    throw new InvalidCastException("无法创建 IDesktopWallpaper COM 对象。");
+                }
+
+                return new DesktopWallpaperSession(com, api, shouldUninitialize);
+            }
+            catch
+            {
+                if (punk != IntPtr.Zero)
+                {
+                    Marshal.Release(punk);
+                }
+
+                if (shouldUninitialize)
+                {
+                    CoUninitialize();
+                }
+
+                throw;
+            }
         }
 
         public void Dispose()
         {
             var com = _com;
             _com = null;
-            if (com is not null && Marshal.IsComObject(com))
+            if (com is not null)
             {
                 try
                 {
-                    Marshal.FinalReleaseComObject(com);
+                    com.FinalRelease();
                 }
                 catch
                 {
                     // Nothing useful to do.
                 }
+            }
+
+            if (_shouldUninitialize)
+            {
+                CoUninitialize();
             }
         }
     }

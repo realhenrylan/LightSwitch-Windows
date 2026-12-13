@@ -19,6 +19,7 @@ public sealed class UpdateDownloader : IUpdateFileDownloader, IDisposable
 {
     private const int BufferSize = 81920;
     private const int MaxChecksumBytes = 4096;
+    private const int MaxRedirects = 5;
 
     private readonly HttpClient _httpClient;
     private readonly UpdateCheckOptions _options;
@@ -26,7 +27,7 @@ public sealed class UpdateDownloader : IUpdateFileDownloader, IDisposable
     public UpdateDownloader(UpdateCheckOptions? options = null, HttpMessageHandler? handler = null)
     {
         _options = options ?? new UpdateCheckOptions();
-        _httpClient = new HttpClient(handler ?? new HttpClientHandler())
+        _httpClient = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false })
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
@@ -87,31 +88,35 @@ public sealed class UpdateDownloader : IUpdateFileDownloader, IDisposable
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeout.CancelAfter(_options.DownloadTimeout);
-                using var request = new HttpRequestMessage(HttpMethod.Get, assetUri);
-                using var response = await _httpClient
-                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                var (response, redirectFailure) = await SendWithTrustedRedirectsAsync(assetUri, timeout.Token)
                     .ConfigureAwait(false);
+                if (redirectFailure is not null)
+                {
+                    return redirectFailure;
+                }
 
-                if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+                using var ownedResponse = response!;
+
+                if (ownedResponse.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
                 {
                     return UpdateDownloadResult.Fail(UpdateDownloadStatus.RateLimited,
                         "下载更新包时被 GitHub 限流，请稍后重试。");
                 }
 
-                if (!response.IsSuccessStatusCode)
+                if (!ownedResponse.IsSuccessStatusCode)
                 {
                     return UpdateDownloadResult.Fail(UpdateDownloadStatus.HttpError,
-                        $"下载更新包失败：HTTP {(int)response.StatusCode}。");
+                        $"下载更新包失败：HTTP {(int)ownedResponse.StatusCode}。");
                 }
 
-                var contentLength = response.Content.Headers.ContentLength;
+                var contentLength = ownedResponse.Content.Headers.ContentLength;
                 if (contentLength > _options.MaxDownloadBytes)
                 {
                     return UpdateDownloadResult.Fail(UpdateDownloadStatus.TooLarge,
                         "更新包超过允许的大小，已取消下载。");
                 }
 
-                await using var source = await response.Content.ReadAsStreamAsync(timeout.Token)
+                await using var source = await ownedResponse.Content.ReadAsStreamAsync(timeout.Token)
                     .ConfigureAwait(false);
                 await using var destination = new FileStream(partialPath, FileMode.Create, FileAccess.Write,
                     FileShare.None, BufferSize, useAsync: true);
@@ -208,26 +213,31 @@ public sealed class UpdateDownloader : IUpdateFileDownloader, IDisposable
 
         try
         {
-            using var response = await _httpClient
-                .GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+            var (response, redirectFailure) = await SendWithTrustedRedirectsAsync(uri, timeout.Token)
                 .ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
+            if (redirectFailure is not null)
             {
-                return (null, UpdateDownloadResult.Fail(
-                    response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
-                        ? UpdateDownloadStatus.RateLimited
-                        : UpdateDownloadStatus.HttpError,
-                    $"获取 SHA256 校验文件失败：HTTP {(int)response.StatusCode}。"));
+                return (null, redirectFailure);
             }
 
-            if (response.Content.Headers.ContentLength is > MaxChecksumBytes)
+            using var ownedResponse = response!;
+
+            if (!ownedResponse.IsSuccessStatusCode)
+            {
+                return (null, UpdateDownloadResult.Fail(
+                    ownedResponse.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
+                        ? UpdateDownloadStatus.RateLimited
+                        : UpdateDownloadStatus.HttpError,
+                    $"获取 SHA256 校验文件失败：HTTP {(int)ownedResponse.StatusCode}。"));
+            }
+
+            if (ownedResponse.Content.Headers.ContentLength is > MaxChecksumBytes)
             {
                 return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidResponse,
                     "SHA256 校验文件过大，已取消更新。"));
             }
 
-            var text = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            var text = await ownedResponse.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
             if (text.Length > MaxChecksumBytes)
             {
                 return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidResponse,
@@ -256,6 +266,68 @@ public sealed class UpdateDownloader : IUpdateFileDownloader, IDisposable
                 $"无法读取 SHA256 校验文件：{ex.Message}"));
         }
     }
+
+    private async Task<(HttpResponseMessage? Response, UpdateDownloadResult? Failure)> SendWithTrustedRedirectsAsync(
+        Uri initialUri,
+        CancellationToken cancellationToken)
+    {
+        var currentUri = initialUri;
+        for (var hop = 0; hop <= MaxRedirects; hop++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+            var response = await _httpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (IsRedirectStatus(response.StatusCode))
+            {
+                var location = response.Headers.Location;
+                response.Dispose();
+
+                if (hop == MaxRedirects)
+                {
+                    return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidResponse,
+                        "下载更新时重定向次数过多，已取消下载。"));
+                }
+
+                if (location is null)
+                {
+                    return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidResponse,
+                        "下载更新的重定向响应缺少目标地址。"));
+                }
+
+                var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                if (!TryGetHttpsUri(nextUri.AbsoluteUri, out var validatedNext))
+                {
+                    return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidAsset,
+                        "更新包重定向到了不受信任的地址，已取消下载。"));
+                }
+
+                currentUri = validatedNext;
+                continue;
+            }
+
+            if (response.RequestMessage?.RequestUri is { } finalUri &&
+                !TryGetHttpsUri(finalUri.AbsoluteUri, out _))
+            {
+                response.Dispose();
+                return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidAsset,
+                    "更新包最终地址不在受信任的 HTTPS GitHub 域名范围内，已取消下载。"));
+            }
+
+            return (response, null);
+        }
+
+        return (null, UpdateDownloadResult.Fail(UpdateDownloadStatus.InvalidResponse,
+            "下载更新时重定向次数过多，已取消下载。"));
+    }
+
+    private static bool IsRedirectStatus(HttpStatusCode statusCode) => statusCode is
+        HttpStatusCode.MovedPermanently or
+        HttpStatusCode.Found or
+        HttpStatusCode.SeeOther or
+        HttpStatusCode.TemporaryRedirect or
+        HttpStatusCode.PermanentRedirect;
 
     private static string? ParseSha256(string? content)
     {

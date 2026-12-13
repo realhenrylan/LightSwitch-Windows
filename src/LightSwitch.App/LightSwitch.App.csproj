@@ -5,7 +5,7 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>LightSwitch.App</RootNamespace>
-    <AssemblyName>LightSwitch</AssemblyName>
+    <AssemblyName>LightSwitch.Settings</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
@@ -43,9 +43,9 @@
   </ItemGroup>
 
   <!-- dotnet publish omits the XAML compiler output (.xbf) and the resource
-       index (.pri) for unpackaged WinUI 3 apps. Without them the app starts in
-       tray mode but crashes when the first Window is created. Copy them next to
-       the published executable explicitly. -->
+       index (.pri) for unpackaged WinUI 3 apps. Without them the app starts
+       without resources or crashes when the first Window is created. Copy
+       them next to the published executable explicitly. -->
   <Target Name="CopyXamlArtifactsToPublish" AfterTargets="Publish" Condition="'$(PublishDir)' != ''">
     <ItemGroup>
       <_XamlPublishArtifact Include="$(TargetDir)*.xbf" />

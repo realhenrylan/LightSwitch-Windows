@@ -1,6 +1,9 @@
+using System.Text.Json.Serialization;
+
 namespace LightSwitch.Core;
 
 /// <summary>How LightSwitch decides between the light and the dark appearance.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ScheduleMode>))]
 public enum ScheduleMode
 {
     Off = 0,
@@ -10,6 +13,7 @@ public enum ScheduleMode
 }
 
 /// <summary>Mirrors the Win32 WALLPAPER_POSITION values.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<WallpaperPosition>))]
 public enum WallpaperPosition
 {
     Center = 0,
@@ -21,6 +25,7 @@ public enum WallpaperPosition
 }
 
 /// <summary>Why the engine ran an evaluation. Only used for logging and the state snapshot.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<EvaluationTrigger>))]
 public enum EvaluationTrigger
 {
     Startup = 0,
@@ -30,7 +35,6 @@ public enum EvaluationTrigger
     ManualWallpaper = 4,
     NightLightChanged = 5,
     SystemEvent = 6,
-    Resume = 7,
 }
 
 /// <summary>A local-time sunrise/sunset pair expressed as minutes after midnight.</summary>

@@ -1,5 +1,6 @@
 using System.Threading;
 using LightSwitch.Core;
+using LightSwitch.Core.Ipc;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 
@@ -7,36 +8,15 @@ namespace LightSwitch.App;
 
 public static class Program
 {
-    internal static string[] StartupArgs { get; private set; } = Array.Empty<string>();
-
     [STAThread]
     public static void Main(string[] args)
     {
-        StartupArgs = args;
-        var command = CommandLine.Parse(args);
-
         try
         {
-            if (command.IsOneShot)
-            {
-                if (!CliRunner.TryForward(command))
-                {
-                    CliRunner.Execute(command);
-                }
-
-                return;
-            }
-
-            using var mutex = new Mutex(true, @"Local\LightSwitch.SingleInstance", out var createdNew);
+            using var mutex = new Mutex(true, IpcProtocol.SettingsSingleInstanceMutexName, out var createdNew);
             if (!createdNew)
             {
-                // A logon/background launch must never pop the window of an
-                // instance the user already has running.
-                if (!command.Hidden)
-                {
-                    CliRunner.SignalShow();
-                }
-
+                SignalExistingWindow();
                 return;
             }
 
@@ -54,15 +34,34 @@ public static class Program
         {
             try
             {
-                Log.Initialize(AppPaths.LogPath);
-                Log.Error("Fatal startup error", ex);
+                Log.Initialize(AppPaths.LogPath, "Settings");
+                Log.Error("Fatal settings startup error", ex);
             }
             catch
             {
                 // Nothing else we can do.
             }
 
-            NativeMethods.MessageBoxW(IntPtr.Zero, $"LightSwitch 启动失败：\n{ex.Message}", "LightSwitch", 0x10);
+            NativeMethods.MessageBoxW(IntPtr.Zero, $"LightSwitch 设置窗口启动失败：\n{ex.Message}", "LightSwitch", 0x10);
+        }
+    }
+
+    private static void SignalExistingWindow()
+    {
+        try
+        {
+            NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+            if (EventWaitHandle.TryOpenExisting(IpcProtocol.SettingsActivateEventName, out var activateEvent))
+            {
+                using (activateEvent)
+                {
+                    activateEvent.Set();
+                }
+            }
+        }
+        catch
+        {
+            // Best effort activation only.
         }
     }
 }

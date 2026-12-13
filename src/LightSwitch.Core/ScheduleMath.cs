@@ -23,8 +23,6 @@ public static class ScheduleMath
         return normalized < 0 ? normalized + 1440 : normalized;
     }
 
-    public static int ToMinutes(int hour, int minute) => NormalizeMinutes(hour * 60 + minute);
-
     public static string FormatMinutes(int minutes) =>
         TimeSpan.FromMinutes(NormalizeMinutes(minutes)).ToString(@"hh\:mm");
 
@@ -34,14 +32,6 @@ public static class ScheduleMath
         var nextLight = NextOccurrence(now, lightMinutes);
         var nextDark = NextOccurrence(now, darkMinutes);
         return nextLight <= nextDark ? nextLight : nextDark;
-    }
-
-    public static DateTime? NextBoundary(DateTime now, SunTimes? sunTimes, ScheduleMode mode, int fallbackLight, int fallbackDark)
-    {
-        var (light, dark) = mode == ScheduleMode.SunsetToSunrise && sunTimes is { } times
-            ? (times.SunriseMinutes, times.SunsetMinutes)
-            : (fallbackLight, fallbackDark);
-        return NextBoundary(now, light, dark);
     }
 
     private static DateTime NextOccurrence(DateTime now, int minutes)

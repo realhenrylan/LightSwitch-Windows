@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using System.Text.Json;
 
 namespace LightSwitch.Core.Updates;
@@ -16,6 +17,7 @@ public interface IReleaseSource
 public sealed class GitHubReleaseClient : IReleaseSource, IDisposable
 {
     private const string AcceptHeader = "application/vnd.github+json";
+    private const int MaxResponseBytes = 4 * 1024 * 1024;
     private readonly HttpClient _httpClient;
     private readonly UpdateCheckOptions _options;
 
@@ -54,7 +56,20 @@ public sealed class GitHubReleaseClient : IReleaseSource, IDisposable
                     $"GitHub Releases 接口返回 HTTP {(int)response.StatusCode}。");
             }
 
-            var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            if (response.Content.Headers.ContentLength is > MaxResponseBytes)
+            {
+                return ReleaseFetchResult.Fail(ReleaseFetchStatus.InvalidResponse,
+                    "GitHub 返回的版本列表响应过大，已取消解析。");
+            }
+
+            var json = await ReadBoundedStringAsync(response.Content, MaxResponseBytes, timeout.Token)
+                .ConfigureAwait(false);
+            if (json is null)
+            {
+                return ReleaseFetchResult.Fail(ReleaseFetchStatus.InvalidResponse,
+                    "GitHub 返回的版本列表响应过大，已取消解析。");
+            }
+
             var releases = ParseReleases(json);
             return ReleaseFetchResult.Ok(releases);
         }
@@ -188,6 +203,31 @@ public sealed class GitHubReleaseClient : IReleaseSource, IDisposable
         }
 
         return releases;
+    }
+
+    private static async Task<string?> ReadBoundedStringAsync(HttpContent content, int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var memory = new MemoryStream();
+        var buffer = new byte[16384];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (memory.Length + read > maxBytes)
+            {
+                return null;
+            }
+
+            memory.Write(buffer, 0, read);
+        }
+
+        return Encoding.UTF8.GetString(memory.GetBuffer(), 0, (int)memory.Length);
     }
 
     private static string GetString(JsonElement element, string property) =>

@@ -21,7 +21,9 @@ param(
     [string] $PublishDirectory,
 
     [Parameter(Mandatory = $true)]
-    [string] $DotnetRoot
+    [string] $DotnetRoot,
+
+    [string] $AppName = 'LightSwitch.Settings'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,8 +51,8 @@ if (-not $fxrDir) {
     throw "No hostfxr found under $fxrRoot"
 }
 
-$runtimeConfigPath = Join-Path $publish 'LightSwitch.runtimeconfig.json'
-$depsPath = Join-Path $publish 'LightSwitch.deps.json'
+$runtimeConfigPath = Join-Path $publish "$AppName.runtimeconfig.json"
+$depsPath = Join-Path $publish "$AppName.deps.json"
 if (-not (Test-Path -LiteralPath $runtimeConfigPath)) { throw "Missing $runtimeConfigPath" }
 if (-not (Test-Path -LiteralPath $depsPath)) { throw "Missing $depsPath" }
 

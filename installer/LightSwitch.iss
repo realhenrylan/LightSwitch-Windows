@@ -28,10 +28,14 @@
 #if !FileExists(PublishDir + "\LightSwitch.exe")
   #error The publish folder does not contain LightSwitch.exe. Run build.ps1 -Publish first, or pass /DPublishDir=<folder>.
 #endif
+#if !FileExists(PublishDir + "\LightSwitch.Settings.exe")
+  #error The publish folder does not contain LightSwitch.Settings.exe. Run build.ps1 -Publish first, or pass /DPublishDir=<folder>.
+#endif
 
 #define MyAppName "LightSwitch"
 #define MyAppPublisher "LightSwitch"
 #define MyAppExeName "LightSwitch.exe"
+#define MySettingsExeName "LightSwitch.Settings.exe"
 #define MyAppUrl "https://github.com/realhenrylan/LightSwitch-Windows"
 #define MyAppIssuesUrl MyAppUrl + "/issues"
 
@@ -123,8 +127,9 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LightSwitch"; Flags: uninsdeletevalue
 
 [UninstallRun]
-; Stop the tray process before deleting its files. The uninstaller runs from
-; %TEMP%, so it is safe to kill LightSwitch.exe by name.
+; Stop both the daemon and the settings UI before deleting files. The uninstaller
+; runs from %TEMP%, so it is safe to stop them by image name.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MySettingsExeName} /T"; Flags: runhidden; RunOnceId: "StopLightSwitchSettings"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: runhidden; RunOnceId: "StopLightSwitch"
 
 [Code]
@@ -141,6 +146,8 @@ var
   ResultCode: Integer;
 begin
   { taskkill returns 128 when no matching process exists; that is fine. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MySettingsExeName} /T', '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName} /T', '',
     SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);

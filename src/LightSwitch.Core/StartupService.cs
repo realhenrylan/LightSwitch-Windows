@@ -30,7 +30,7 @@ public sealed class StartupService : IStartupService
         }
     }
 
-    public string ExpectedCommand => $"\"{AppPaths.ExecutablePath}\" {StartupArgument}";
+    public string ExpectedCommand => $"\"{AppPaths.DaemonExecutablePath}\" {StartupArgument}";
 
     public bool TrySetEnabled(bool enabled, out string? error)
     {
@@ -46,7 +46,7 @@ public sealed class StartupService : IStartupService
 
             if (enabled)
             {
-                var exe = AppPaths.ExecutablePath;
+                var exe = AppPaths.DaemonExecutablePath;
                 if (!File.Exists(exe))
                 {
                     error = "找不到应用程序路径，无法设置开机启动。";

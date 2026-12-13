@@ -18,19 +18,27 @@ namespace LightSwitch.App;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly AppHost _host;
+    private readonly SettingsHostClient _host;
     private readonly NativeMethods.SubclassProc _subclassProc;
+    private readonly SemaphoreSlim _commitGate = new(1, 1);
+
     private AppSettings _edit;
     private bool _initializing;
     private string? _lastError;
     private DispatcherQueueTimer? _commitTimer;
+    private long _dirtyVersion;
+    private long _committedVersion;
     private ReleaseInfo? _pendingUpdate;
     private string? _downloadedFilePath;
     private CancellationTokenSource? _downloadCancellation;
     private bool _checkingUpdate;
     private bool _downloadingUpdate;
+    private bool _hiddenDuringDownload;
+    private bool _allowClose;
+    private bool _closingFromDaemon;
+    private bool _isClosingFlow;
 
-    public MainWindow(AppHost host)
+    public MainWindow(SettingsHostClient host)
     {
         _host = host;
         _edit = host.Settings.Clone();
@@ -42,11 +50,30 @@ public sealed partial class MainWindow : Window
 
         _host.StateUpdated += OnHostStateUpdated;
         _host.BackgroundUpdateChecked += OnBackgroundUpdateChecked;
-        RestoreUpdateState();
-        UpdateState(_host.Engine.State);
+        _host.ActivateRequested += OnHostActivateRequested;
+        _host.DaemonExiting += OnHostDaemonExiting;
+        _host.ConnectionLost += OnHostConnectionLost;
 
+        RestoreUpdateState();
+        UpdateState(_host.State);
+
+        AppWindow.Closing += OnWindowClosing;
         Closed += OnClosed;
         Activated += OnActivated;
+    }
+
+    public void ShowAndActivate()
+    {
+        _hiddenDuringDownload = false;
+        if (AppWindow.Presenter is OverlappedPresenter presenter &&
+            presenter.State == OverlappedPresenterState.Minimized)
+        {
+            presenter.Restore();
+        }
+
+        AppWindow.Show();
+        Activate();
+        NativeMethods.SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
     }
 
     private void ConfigureWindow()
@@ -221,30 +248,57 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Commit()
+    private async Task CommitAsync()
     {
-        var error = _host.SaveSettings(_edit.Clone());
-        if (error is not null)
+        await _commitGate.WaitAsync();
+        try
         {
-            ShowMessage("设置未保存", error, InfoBarSeverity.Error);
-            return;
-        }
+            while (_committedVersion < _dirtyVersion)
+            {
+                var targetVersion = _dirtyVersion;
+                var snapshot = _edit.Clone();
+                var error = await _host.SaveSettingsAsync(snapshot);
+                _committedVersion = targetVersion;
 
-        _edit = _host.Settings.Clone();
-        _lastError = null;
-        UpdateState(_host.Engine.State);
+                if (_allowClose || _closingFromDaemon)
+                {
+                    return;
+                }
+
+                if (error is not null)
+                {
+                    ShowMessage("设置未保存", error, InfoBarSeverity.Error);
+                    return;
+                }
+
+                if (_dirtyVersion == targetVersion)
+                {
+                    _edit = _host.Settings.Clone();
+                }
+
+                _lastError = null;
+                UpdateState(_host.State);
+            }
+        }
+        finally
+        {
+            _commitGate.Release();
+        }
     }
 
-    /// <summary>
-    /// Time pickers and number boxes fire once per interaction, and each commit
-    /// saves the file and runs a full evaluation. Coalesce them into one commit
-    /// so dragging a number box does not produce a burst of evaluations.
-    /// </summary>
     private void ScheduleCommit()
     {
+        _dirtyVersion++;
         _commitTimer ??= CreateCommitTimer();
         _commitTimer.Stop();   // Restart: only the last change in the window lands.
         _commitTimer.Start();
+    }
+
+    private void CommitImmediate()
+    {
+        _dirtyVersion++;
+        _commitTimer?.Stop();
+        _ = CommitAsync();
     }
 
     private DispatcherQueueTimer CreateCommitTimer()
@@ -252,43 +306,78 @@ public sealed partial class MainWindow : Window
         var timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromMilliseconds(400);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) => Commit();
+        timer.Tick += (_, _) => _ = CommitAsync();
         return timer;
     }
 
-    /// <summary>Applies a still-pending debounced edit before an action that needs it.</summary>
-    private void FlushPendingCommit()
+    /// <summary>Applies any still-pending debounced edit before an IPC action or exit.</summary>
+    private async Task FlushPendingCommitAsync()
     {
         if (_commitTimer?.IsRunning == true)
         {
             _commitTimer.Stop();
-            Commit();
-        }
-    }
-
-    private void OnHostStateUpdated(EngineState state)
-    {
-        void Apply()
-        {
-            var modeChanged = _host.Settings.ScheduleMode != _edit.ScheduleMode;
-            var wallpaperChanged = _host.Settings.ChangeWallpaper != _edit.ChangeWallpaper;
-            if (modeChanged || wallpaperChanged)
-            {
-                _edit = _host.Settings.Clone();
-                LoadSettingsIntoUi();
-            }
-
-            UpdateState(state);
         }
 
-        if (DispatcherQueue.HasThreadAccess)
+        if (_committedVersion < _dirtyVersion)
         {
-            Apply();
+            await CommitAsync();
         }
         else
         {
-            DispatcherQueue.TryEnqueue(Apply);
+            // Ensure any in-flight CommitAsync has completed.
+            await _commitGate.WaitAsync();
+            _commitGate.Release();
         }
+    }
+
+    private void OnHostStateUpdated(AppSettings settings, EngineState state)
+    {
+        if (_allowClose || _closingFromDaemon)
+        {
+            return;
+        }
+
+        if (_committedVersion == _dirtyVersion &&
+            (_edit.ScheduleMode != settings.ScheduleMode ||
+             _edit.ChangeWallpaper != settings.ChangeWallpaper))
+        {
+            _edit = settings.Clone();
+            LoadSettingsIntoUi();
+        }
+
+        UpdateState(state);
+    }
+
+    private void OnHostActivateRequested()
+    {
+        if (!_allowClose && !_closingFromDaemon)
+        {
+            ShowAndActivate();
+        }
+    }
+
+    private void OnHostDaemonExiting()
+    {
+        if (_allowClose || _closingFromDaemon)
+        {
+            return;
+        }
+
+        _closingFromDaemon = true;
+        _allowClose = true;
+        CancelDownload();
+        Close();
+        Application.Current.Exit();
+    }
+
+    private void OnHostConnectionLost()
+    {
+        if (_allowClose || _closingFromDaemon)
+        {
+            return;
+        }
+
+        ShowMessage("连接已断开", "与 LightSwitch 后台服务的连接已断开，请重新打开 LightSwitch。", InfoBarSeverity.Error);
     }
 
     private void UpdateState(EngineState state)
@@ -362,10 +451,6 @@ public sealed partial class MainWindow : Window
 
     private void UpdateAppearanceButtons(EngineState state)
     {
-        // Exactly one of the three buttons shows the active choice:
-        // 浅色/深色 while a manual choice is in effect (or while automatic
-        // control is off), 恢复自动 while the schedule is driving the look.
-        // Prefer ManualLight because IsLightTarget re-syncs to the system theme.
         bool? selectedLight = state.IsManualOverride
             ? state.ManualLight ?? state.IsLightTarget
             : state.Mode == ScheduleMode.Off
@@ -413,25 +498,123 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // The tray can change the mode without the window being visible.
-        if (_host.Settings.ScheduleMode != _edit.ScheduleMode ||
-            _host.Settings.ChangeWallpaper != _edit.ChangeWallpaper)
+        _hiddenDuringDownload = false;
+
+        if (_committedVersion == _dirtyVersion &&
+            (_host.Settings.ScheduleMode != _edit.ScheduleMode ||
+             _host.Settings.ChangeWallpaper != _edit.ChangeWallpaper))
         {
             _edit = _host.Settings.Clone();
             LoadSettingsIntoUi();
-            UpdateState(_host.Engine.State);
+            UpdateState(_host.State);
         }
+    }
+
+    private void OnWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_allowClose || _closingFromDaemon)
+        {
+            return;
+        }
+
+        args.Cancel = true;
+        _ = HandleUserCloseAsync();
+    }
+
+    private async Task HandleUserCloseAsync()
+    {
+        if (_isClosingFlow)
+        {
+            return;
+        }
+
+        _isClosingFlow = true;
+        try
+        {
+            if (_downloadingUpdate)
+            {
+                if (_edit.CloseToTray)
+                {
+                    var dialog = new ContentDialog
+                    {
+                        Title = "正在下载更新",
+                        Content = "关闭设置窗口会中断更新下载。若要保持后台下载，可选择隐藏窗口到托盘。",
+                        PrimaryButtonText = "隐藏窗口继续下载",
+                        SecondaryButtonText = "取消下载并关闭",
+                        CloseButtonText = "返回",
+                        DefaultButton = ContentDialogButton.Primary,
+                        XamlRoot = RootGrid.XamlRoot,
+                    };
+
+                    var choice = await dialog.ShowAsync();
+                    if (choice == ContentDialogResult.Primary)
+                    {
+                        _hiddenDuringDownload = true;
+                        AppWindow.Hide();
+                        return;
+                    }
+
+                    if (choice != ContentDialogResult.Secondary)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    var dialog = new ContentDialog
+                    {
+                        Title = "正在下载更新",
+                        Content = "关闭窗口将退出 LightSwitch 并取消更新下载，是否继续？",
+                        PrimaryButtonText = "取消下载并退出",
+                        CloseButtonText = "继续下载",
+                        DefaultButton = ContentDialogButton.Close,
+                        XamlRoot = RootGrid.XamlRoot,
+                    };
+
+                    if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+                    {
+                        return;
+                    }
+                }
+            }
+
+            await FlushPendingCommitAsync();
+
+            if (!_edit.CloseToTray)
+            {
+                await _host.ExitDaemonAsync();
+            }
+
+            ExitSettingsProcess();
+        }
+        finally
+        {
+            _isClosingFlow = false;
+        }
+    }
+
+    private void ExitSettingsProcess()
+    {
+        CancelDownload();
+        _allowClose = true;
+        Close();
+        Application.Current.Exit();
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
-        // Persist any debounced edit before the window goes away.
-        FlushPendingCommit();
         _host.StateUpdated -= OnHostStateUpdated;
         _host.BackgroundUpdateChecked -= OnBackgroundUpdateChecked;
+        _host.ActivateRequested -= OnHostActivateRequested;
+        _host.DaemonExiting -= OnHostDaemonExiting;
+        _host.ConnectionLost -= OnHostConnectionLost;
 
-        // Cancel an in-flight download instead of disposing its source: the download
-        // may still be registering the token, and a canceled token is harmless here.
+        CancelDownload();
+        _host.Dispose();
+    }
+
+    private void CancelDownload()
+    {
         try
         {
             _downloadCancellation?.Cancel();
@@ -455,7 +638,7 @@ public sealed partial class MainWindow : Window
         {
             _edit.ScheduleMode = mode;
             UpdateEnabledStates();
-            Commit();
+            CommitImmediate();
         }
     }
 
@@ -505,7 +688,7 @@ public sealed partial class MainWindow : Window
 
         _edit.ChangeSystem = SystemToggle.IsOn;
         _edit.ChangeApps = AppsToggle.IsOn;
-        Commit();
+        CommitImmediate();
     }
 
     private void OnWallpaperToggled(object sender, RoutedEventArgs e)
@@ -516,7 +699,7 @@ public sealed partial class MainWindow : Window
         }
 
         _edit.ChangeWallpaper = WallpaperToggle.IsOn;
-        Commit();
+        CommitImmediate();
     }
 
     private void OnPositionChanged(object sender, SelectionChangedEventArgs e)
@@ -529,7 +712,7 @@ public sealed partial class MainWindow : Window
         if (Enum.TryParse<WallpaperPosition>(item.Tag?.ToString(), out var position))
         {
             _edit.WallpaperPosition = position;
-            Commit();
+            CommitImmediate();
         }
     }
 
@@ -541,7 +724,7 @@ public sealed partial class MainWindow : Window
         }
 
         _edit.RunAtStartup = StartupToggle.IsOn;
-        Commit();
+        CommitImmediate();
     }
 
     private void OnGeneralToggled(object sender, RoutedEventArgs e)
@@ -553,7 +736,7 @@ public sealed partial class MainWindow : Window
 
         _edit.CloseToTray = CloseToTrayToggle.IsOn;
         _edit.MinimizeToTray = MinimizeToTrayToggle.IsOn;
-        Commit();
+        CommitImmediate();
     }
 
     private void OnHotkeyToggled(object sender, RoutedEventArgs e)
@@ -564,7 +747,7 @@ public sealed partial class MainWindow : Window
         }
 
         _edit.HotkeyEnabled = HotkeyToggle.IsOn;
-        Commit();
+        CommitImmediate();
     }
 
     private async void OnPickLightWallpaper(object sender, RoutedEventArgs e)
@@ -578,7 +761,7 @@ public sealed partial class MainWindow : Window
         _edit.LightWallpaper = path;
         LightWallpaperPath.Text = path;
         LightPreview.Source = LoadPreview(path);
-        Commit();
+        CommitImmediate();
     }
 
     private async void OnPickDarkWallpaper(object sender, RoutedEventArgs e)
@@ -592,7 +775,7 @@ public sealed partial class MainWindow : Window
         _edit.DarkWallpaper = path;
         DarkWallpaperPath.Text = path;
         DarkPreview.Source = LoadPreview(path);
-        Commit();
+        CommitImmediate();
     }
 
     private async Task<string?> PickImageAsync()
@@ -627,7 +810,7 @@ public sealed partial class MainWindow : Window
         _edit.LightWallpaper = string.Empty;
         LightWallpaperPath.Text = "未选择";
         LightPreview.Source = null;
-        Commit();
+        CommitImmediate();
     }
 
     private void OnClearDarkWallpaper(object sender, RoutedEventArgs e)
@@ -635,16 +818,18 @@ public sealed partial class MainWindow : Window
         _edit.DarkWallpaper = string.Empty;
         DarkWallpaperPath.Text = "未选择";
         DarkPreview.Source = null;
-        Commit();
+        CommitImmediate();
     }
 
-    private void OnApplyLightWallpaper(object sender, RoutedEventArgs e) => ApplyWallpaperPreview(true, _edit.LightWallpaper);
+    private void OnApplyLightWallpaper(object sender, RoutedEventArgs e) =>
+        _ = ApplyWallpaperPreviewAsync(true, _edit.LightWallpaper);
 
-    private void OnApplyDarkWallpaper(object sender, RoutedEventArgs e) => ApplyWallpaperPreview(false, _edit.DarkWallpaper);
+    private void OnApplyDarkWallpaper(object sender, RoutedEventArgs e) =>
+        _ = ApplyWallpaperPreviewAsync(false, _edit.DarkWallpaper);
 
-    private void ApplyWallpaperPreview(bool light, string path)
+    private async Task ApplyWallpaperPreviewAsync(bool light, string path)
     {
-        FlushPendingCommit();
+        await FlushPendingCommitAsync();
 
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
@@ -652,34 +837,53 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var error = _host.SaveSettings(_edit.Clone());
+        var error = await _host.ApplyWallpaperPreviewAsync(light);
         if (error is not null)
         {
-            ShowMessage("设置未保存", error, InfoBarSeverity.Error);
+            ShowMessage("壁纸应用失败", error, InfoBarSeverity.Error);
             return;
         }
 
-        _edit = _host.Settings.Clone();
-        _host.ApplyWallpaperPreview(light);
+        UpdateState(_host.State);
     }
 
-    private void OnLightClick(object sender, RoutedEventArgs e)
+    private async void OnLightClick(object sender, RoutedEventArgs e)
     {
-        // The engine reads the saved settings, so a pending edit must land first.
-        FlushPendingCommit();
-        _host.ManualApply(true);
+        await FlushPendingCommitAsync();
+        var error = await _host.ManualApplyAsync(true);
+        if (error is not null)
+        {
+            ShowMessage("切换外观失败", error, InfoBarSeverity.Error);
+            return;
+        }
+
+        UpdateState(_host.State);
     }
 
-    private void OnDarkClick(object sender, RoutedEventArgs e)
+    private async void OnDarkClick(object sender, RoutedEventArgs e)
     {
-        FlushPendingCommit();
-        _host.ManualApply(false);
+        await FlushPendingCommitAsync();
+        var error = await _host.ManualApplyAsync(false);
+        if (error is not null)
+        {
+            ShowMessage("切换外观失败", error, InfoBarSeverity.Error);
+            return;
+        }
+
+        UpdateState(_host.State);
     }
 
-    private void OnRestoreAutoClick(object sender, RoutedEventArgs e)
+    private async void OnRestoreAutoClick(object sender, RoutedEventArgs e)
     {
-        FlushPendingCommit();
-        _host.RestoreAutomatic();
+        await FlushPendingCommitAsync();
+        var error = await _host.RestoreAutomaticAsync();
+        if (error is not null)
+        {
+            ShowMessage("恢复自动调度失败", error, InfoBarSeverity.Error);
+            return;
+        }
+
+        UpdateState(_host.State);
     }
 
     private void RestoreUpdateState()
@@ -862,6 +1066,7 @@ public sealed partial class MainWindow : Window
         InstallUpdateButton.Visibility = Visibility.Collapsed;
         OpenDownloadButton.Visibility = Visibility.Collapsed;
 
+        var succeeded = false;
         try
         {
             var progress = new Progress<double>(value =>
@@ -872,8 +1077,14 @@ public sealed partial class MainWindow : Window
             });
 
             var result = await _host.DownloadUpdateAsync(release, progress, _downloadCancellation.Token);
+            if (_allowClose || _closingFromDaemon)
+            {
+                return;
+            }
+
             if (result.Success && result.FilePath is { } path)
             {
+                succeeded = true;
                 _downloadedFilePath = path;
                 UpdateProgressBar.Value = 1;
                 UpdateProgressText.Text = "下载完成，SHA256 校验通过。";
@@ -890,20 +1101,46 @@ public sealed partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            UpdateProgressText.Text = "下载已取消。";
+            if (!_allowClose && !_closingFromDaemon)
+            {
+                UpdateProgressText.Text = "下载已取消。";
+            }
         }
         catch (Exception ex)
         {
             Log.Error("Update download failed", ex);
-            ShowMessage("下载更新失败", ex.Message, InfoBarSeverity.Error);
-            UpdateProgressText.Text = "下载失败。";
+            if (!_allowClose && !_closingFromDaemon)
+            {
+                ShowMessage("下载更新失败", ex.Message, InfoBarSeverity.Error);
+                UpdateProgressText.Text = "下载失败。";
+            }
         }
         finally
         {
             _downloadingUpdate = false;
-            CheckUpdateButton.IsEnabled = true;
-            DownloadUpdateButton.IsEnabled = _pendingUpdate is not null;
-            PostponeUpdateButton.IsEnabled = _pendingUpdate is not null;
+            if (!_allowClose && !_closingFromDaemon)
+            {
+                CheckUpdateButton.IsEnabled = true;
+                DownloadUpdateButton.IsEnabled = _pendingUpdate is not null;
+                PostponeUpdateButton.IsEnabled = _pendingUpdate is not null;
+
+                if (_hiddenDuringDownload && !AppWindow.IsVisible)
+                {
+                    _hiddenDuringDownload = false;
+                    if (succeeded)
+                    {
+                        // Surface the window so the user can inspect and confirm installation
+                        // rather than leaving a hidden UI process resident in memory.
+                        ShowAndActivate();
+                    }
+                    else
+                    {
+                        // Restore the minimize-to-exit memory-release behavior once a canceled/failed download ends.
+                        await FlushPendingCommitAsync();
+                        ExitSettingsProcess();
+                    }
+                }
+            }
         }
     }
 
@@ -993,14 +1230,14 @@ public sealed partial class MainWindow : Window
         }
 
         _edit.CheckForUpdates = CheckForUpdatesToggle.IsOn;
-        Commit();
+        CommitImmediate();
     }
 
     private void OnOpenReleasesPageClick(object sender, RoutedEventArgs e)
     {
         try
         {
-            Process.Start(new ProcessStartInfo(AppHost.ReleasesPage) { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo(SettingsHostClient.ReleasesPage) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -1020,19 +1257,44 @@ public sealed partial class MainWindow : Window
     {
         if (msg == NativeMethods.WM_SIZE &&
             wParam.ToInt32() == NativeMethods.SIZE_MINIMIZED &&
-            _host.Settings.MinimizeToTray)
+            _edit.MinimizeToTray)
         {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (AppWindow.Presenter is OverlappedPresenter presenter)
-                {
-                    presenter.Minimize();
-                }
-
-                AppWindow.Hide();
-            });
+            DispatcherQueue.TryEnqueue(() => _ = HandleMinimizeToTrayAsync());
         }
 
         return NativeMethods.DefSubclassProc(hWnd, msg, wParam, lParam);
+    }
+
+    private async Task HandleMinimizeToTrayAsync()
+    {
+        if (_allowClose || _closingFromDaemon || _isClosingFlow)
+        {
+            return;
+        }
+
+        if (_downloadingUpdate)
+        {
+            // Keep download alive by temporarily hiding instead of exiting.
+            _hiddenDuringDownload = true;
+            if (AppWindow.Presenter is OverlappedPresenter presenter)
+            {
+                presenter.Minimize();
+            }
+
+            AppWindow.Hide();
+            return;
+        }
+
+        _isClosingFlow = true;
+        try
+        {
+            AppWindow.Hide();
+            await FlushPendingCommitAsync();
+            ExitSettingsProcess();
+        }
+        finally
+        {
+            _isClosingFlow = false;
+        }
     }
 }

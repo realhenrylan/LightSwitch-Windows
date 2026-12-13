@@ -1,7 +1,6 @@
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using LightSwitch.Core.Serialization;
 
 namespace LightSwitch.Core;
 
@@ -20,16 +19,6 @@ public enum SaveResult
 /// </summary>
 public sealed class SettingsService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        AllowTrailingCommas = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        WriteIndented = true,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-        Converters = { new JsonStringEnumConverter() },
-    };
-
     public SettingsService(string? configPath = null)
     {
         ConfigPath = configPath ?? AppPaths.ConfigPath;
@@ -104,7 +93,7 @@ public sealed class SettingsService
     public SaveResult Save(AppSettings settings)
     {
         settings.Normalize();
-        var json = JsonSerializer.Serialize(settings, JsonOptions);
+        var json = JsonSerializer.Serialize(settings, LightSwitchJsonContext.IndentedFile.AppSettings);
         if (string.Equals(json, LastJson, StringComparison.Ordinal))
         {
             Current = settings;
@@ -154,9 +143,10 @@ public sealed class SettingsService
         }
     }
 
-    private static AppSettings Deserialize(string json)
+    public static AppSettings Deserialize(string json)
     {
-        var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+        var settings = JsonSerializer.Deserialize(json, LightSwitchJsonContext.IndentedFile.AppSettings)
+                       ?? new AppSettings();
         settings.Normalize();
         return settings;
     }
