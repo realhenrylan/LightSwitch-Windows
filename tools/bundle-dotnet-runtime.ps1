@@ -36,10 +36,11 @@ if (-not (Test-Path -LiteralPath $runtimeRoot)) {
 }
 
 $runtimeDir = Get-ChildItem -LiteralPath $runtimeRoot -Directory |
+    Where-Object { $_.Name -match '^10\.' } |
     Sort-Object { [version]$_.Name } -Descending |
     Select-Object -First 1
 if (-not $runtimeDir) {
-    throw "No .NET runtime found under $runtimeRoot"
+    throw "No .NET 10 runtime found under $runtimeRoot"
 }
 
 $runtimeVersion = $runtimeDir.Name

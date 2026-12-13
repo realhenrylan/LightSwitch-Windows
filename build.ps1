@@ -51,6 +51,13 @@ $env:DOTNET_NOLOGO = '1'
 
 function Resolve-Dotnet {
     $candidates = @()
+    if ($env:DOTNET_ROOT) {
+        $fromRoot = Join-Path $env:DOTNET_ROOT 'dotnet.exe'
+        if (Test-Path -LiteralPath $fromRoot) {
+            $candidates += $fromRoot
+        }
+    }
+
     $command = Get-Command dotnet -ErrorAction SilentlyContinue
     if ($command) {
         $candidates += $command.Source
@@ -61,10 +68,21 @@ function Resolve-Dotnet {
         $candidates += $local
     }
 
+    $seen = @{}
     foreach ($candidate in $candidates) {
+        if (-not $candidate -or $seen.ContainsKey($candidate.ToLowerInvariant())) {
+            continue
+        }
+        $seen[$candidate.ToLowerInvariant()] = $true
+
         try {
+            $sdks = & $candidate --list-sdks 2>$null
+            if ($LASTEXITCODE -eq 0 -and ($sdks | Where-Object { $_ -match '^10\.' })) {
+                return $candidate
+            }
+
             $version = & $candidate --version 2>$null
-            if ($LASTEXITCODE -eq 0 -and $version -match '^10\.') {
+            if ($LASTEXITCODE -eq 0 -and $version -match '^1[0-9]\.') {
                 return $candidate
             }
         }
