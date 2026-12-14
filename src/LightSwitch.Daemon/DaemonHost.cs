@@ -24,6 +24,7 @@ internal sealed class DaemonHost : IDisposable
 
     private Win32Dispatcher? _dispatcher;
     private IpcServer? _ipcServer;
+    private long _snapshotRevision;
     private bool _exiting;
     private bool _disposed;
 
@@ -244,6 +245,7 @@ internal sealed class DaemonHost : IDisposable
                 res.Settings = Settings.Clone();
                 res.State = _engine.State;
                 res.DaemonVersion = _daemonVersion;
+                res.Revision = _snapshotRevision;
                 return res;
             }
 
@@ -255,6 +257,7 @@ internal sealed class DaemonHost : IDisposable
                 var res = IpcEnvelope.CreateResponse(request, ok: error is null, error: error);
                 res.Settings = Settings.Clone();
                 res.State = _engine.State;
+                res.Revision = _snapshotRevision;
                 return res;
             }
 
@@ -264,6 +267,7 @@ internal sealed class DaemonHost : IDisposable
                 var res = IpcEnvelope.CreateResponse(request, ok: true);
                 res.Settings = Settings.Clone();
                 res.State = _engine.State;
+                res.Revision = _snapshotRevision;
                 return res;
             }
 
@@ -273,6 +277,7 @@ internal sealed class DaemonHost : IDisposable
                 var res = IpcEnvelope.CreateResponse(request, ok: true);
                 res.Settings = Settings.Clone();
                 res.State = _engine.State;
+                res.Revision = _snapshotRevision;
                 return res;
             }
 
@@ -282,6 +287,7 @@ internal sealed class DaemonHost : IDisposable
                 var res = IpcEnvelope.CreateResponse(request, ok: true);
                 res.Settings = Settings.Clone();
                 res.State = _engine.State;
+                res.Revision = _snapshotRevision;
                 return res;
             }
 
@@ -320,6 +326,7 @@ internal sealed class DaemonHost : IDisposable
             }
 
             Settings = settings.Clone();
+            _snapshotRevision++;
             _engine.ApplySettings(Settings, evaluate);
             _tray.SetHotkey(Settings.HotkeyEnabled);
             UpdateTray();
@@ -390,12 +397,14 @@ internal sealed class DaemonHost : IDisposable
                 return;
             }
 
+            _snapshotRevision++;
             UpdateTray();
             if (_ipcServer is { ConnectedClientCount: > 0 })
             {
                 var evt = IpcEnvelope.CreateEvent(IpcEvents.StateUpdated);
                 evt.Settings = Settings.Clone();
                 evt.State = state;
+                evt.Revision = _snapshotRevision;
                 _ = _ipcServer.BroadcastAsync(evt);
             }
         }

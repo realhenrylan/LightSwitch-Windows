@@ -27,6 +27,7 @@ internal static unsafe partial class NativeMethods
     public const int MsgTrayCallback = WM_APP + 100;
 
     public const uint PBT_APMRESUMEAUTOMATIC = 0x0012;
+    public const uint SPI_SETDESKWALLPAPER = 0x0014;
 
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;

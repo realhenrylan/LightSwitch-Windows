@@ -318,6 +318,66 @@ public class AppearanceEngineTests
     }
 
     [Fact]
+    public void EnablingChangeWallpaper_AppliesCurrentSideAndFollowsManualSwitch()
+    {
+        var lightImage = Path.Combine(Path.GetTempPath(), $"LightSwitch-light-{Guid.NewGuid():N}.png");
+        var darkImage = Path.Combine(Path.GetTempPath(), $"LightSwitch-dark-{Guid.NewGuid():N}.png");
+        File.WriteAllBytes(lightImage, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+        File.WriteAllBytes(darkImage, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+        try
+        {
+            var clock = new FakeClock(new DateTime(2026, 11, 1, 10, 0, 0));
+            var theme = new FakeTheme { SystemLight = false, AppsLight = false };
+            var wallpaper = new FakeWallpaper();
+            var settings = new AppSettings
+            {
+                ScheduleMode = ScheduleMode.FixedHours,
+                LightTime = 8 * 60,
+                DarkTime = 20 * 60,
+                ChangeWallpaper = false,
+                LightWallpaper = lightImage,
+                DarkWallpaper = darkImage,
+            };
+            var engine = new AppearanceEngine(settings, theme, new FakeNightLight(), wallpaper, clock);
+
+            // With ChangeWallpaper disabled, auto-switch and manual theme switches leave wallpaper untouched.
+            engine.Evaluate(EvaluationTrigger.Startup);
+            Assert.True(theme.SystemLight);
+            Assert.Equal(0, wallpaper.Applies);
+
+            engine.ManualApply(false);
+            Assert.False(theme.SystemLight);
+            Assert.Equal(0, wallpaper.Applies);
+
+            // Enabling ChangeWallpaper immediately applies the active side's wallpaper.
+            var enabled = settings.Clone();
+            enabled.ChangeWallpaper = true;
+            engine.ApplySettings(enabled);
+            Assert.Equal(darkImage, wallpaper.Path);
+            Assert.Equal(1, wallpaper.Applies);
+
+            // Subsequent manual switch and auto restore both switch wallpapers too.
+            engine.ManualApply(true);
+            Assert.Equal(lightImage, wallpaper.Path);
+            Assert.Equal(2, wallpaper.Applies);
+
+            engine.ManualApply(false);
+            Assert.Equal(darkImage, wallpaper.Path);
+            Assert.Equal(3, wallpaper.Applies);
+
+            engine.ClearManualOverride();
+            Assert.Equal(lightImage, wallpaper.Path);
+            Assert.Equal(4, wallpaper.Applies);
+        }
+        finally
+        {
+            File.Delete(lightImage);
+            File.Delete(darkImage);
+        }
+    }
+
+    [Fact]
     public void OffMode_NeverTouchesTheThemeButSyncsWallpaper()
     {
         var darkImage = Path.Combine(Path.GetTempPath(), $"LightSwitch-dark-{Guid.NewGuid():N}.png");

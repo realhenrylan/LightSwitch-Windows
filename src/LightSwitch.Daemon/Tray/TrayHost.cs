@@ -293,6 +293,14 @@ internal sealed unsafe class TrayHost : IDisposable
             case NativeMethods.WM_SETTINGCHANGE:
             {
                 var area = lParam == IntPtr.Zero ? null : Marshal.PtrToStringUni(lParam);
+                var spiAction = unchecked((uint)wParam.ToInt64());
+                // Ignore pure wallpaper-change broadcasts (including our own Apply/Preview calls)
+                // so previewing a wallpaper is not immediately overwritten 500 ms later.
+                if (spiAction == NativeMethods.SPI_SETDESKWALLPAPER && string.IsNullOrEmpty(area))
+                {
+                    return IntPtr.Zero;
+                }
+
                 if (string.IsNullOrEmpty(area) || area == "ImmersiveColorSet")
                 {
                     SystemChanged?.Invoke();

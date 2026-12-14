@@ -2,6 +2,14 @@
 
 ## [v2.2.0] — 2026-12-13
 
+### 🔄 2026-12-14 更新（壁纸切换体验与稳定性修复）
+
+- **选择壁纸自动开启开关 & 关闭态提示** — 在设置窗口选择浅色或深色壁纸时自动开启「壁纸」自动切换开关；若已选壁纸但开关处于关闭状态，卡片内显示黄色警告提示条并提供「立即启用」按钮。
+- **过滤壁纸广播自回环** — `TrayHost` 忽略纯 `WM_SETTINGCHANGE (SPI_SETDESKWALLPAPER)` 广播，避免应用/预览壁纸后 500 ms 触发多余评估或将预览壁纸立即改回。
+- **IPC 修订号防乱序覆盖** — 为 IPC 响应与 `StateUpdated` 推送增加单调递增 `revision`，`SettingsHostClient` 串行更新快照并丢弃过期事件，避免设置状态被旧推送覆盖回弹。
+- **消除设置页启动多余提交** — 各设置控件回调仅在值真正变化时提交，避免日出日落模式下打开设置页触发无变化的 `SettingsChanged`。
+- **多显示器与 COM 接口加固** — `WallpaperService` 移除槽位错位的未使用 `Enable` 声明，利用 `GetMonitorRect` 过滤已断开的幽灵显示器、逐显示器容错并以 `SetWallpaper(null, path)` 兜底，同时规范化壁纸路径；单元测试增至 **102/102 全部通过**。
+
 ### ⚡ 双进程架构拆分（Native AOT 守护进程 + 按需 WinUI 3 设置端）
 
 - **新建 `src/LightSwitch.Daemon`（`LightSwitch.exe`）** — 基于纯 Win32 STA 消息循环（`GetMessageW` / `Win32Dispatcher` / Win32 `SetTimer`），独占 `AppearanceEngine`、`SettingsService`、`ThemeService`、`WallpaperService`、`NightLightService`、`NightLightWatcher`、`StartupService`、`TrayHost`（`[UnmanagedCallersOnly]` 窗口过程与安全 P/Invoke）及一次性 `CliRunner`；守护进程保持零联网与零 HTTP/TLS 依赖，发布时启用 `PublishAot=true`。

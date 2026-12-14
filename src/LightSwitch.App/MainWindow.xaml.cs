@@ -202,6 +202,13 @@ public sealed partial class MainWindow : Window
         LocationPanel.Visibility = _edit.ScheduleMode == ScheduleMode.SunsetToSunrise
             ? Visibility.Visible
             : Visibility.Collapsed;
+
+        var hasWallpaper = !string.IsNullOrWhiteSpace(_edit.LightWallpaper) ||
+                           !string.IsNullOrWhiteSpace(_edit.DarkWallpaper);
+        WallpaperDisabledBar.IsOpen = !_edit.ChangeWallpaper && hasWallpaper;
+        WallpaperHintText.Text = _edit.ChangeWallpaper
+            ? "切换外观时，LightSwitch 会把对应壁纸应用到每一台显示器。"
+            : "选择浅色或深色壁纸后会自动开启切换；开启右上角开关后，切换外观时会同步更换每一台显示器的壁纸。";
     }
 
     private static void SelectComboByTag(ComboBox combo, string tag)
@@ -273,7 +280,14 @@ public sealed partial class MainWindow : Window
 
                 if (_dirtyVersion == targetVersion)
                 {
-                    _edit = _host.Settings.Clone();
+                    var hostSettings = _host.Settings;
+                    var externalUiChange = _edit.ScheduleMode != hostSettings.ScheduleMode ||
+                                           _edit.ChangeWallpaper != hostSettings.ChangeWallpaper;
+                    _edit = hostSettings.Clone();
+                    if (externalUiChange)
+                    {
+                        LoadSettingsIntoUi();
+                    }
                 }
 
                 _lastError = null;
@@ -634,7 +648,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (Enum.TryParse<ScheduleMode>(item.Tag?.ToString(), out var mode))
+        if (Enum.TryParse<ScheduleMode>(item.Tag?.ToString(), out var mode) &&
+            _edit.ScheduleMode != mode)
         {
             _edit.ScheduleMode = mode;
             UpdateEnabledStates();
@@ -652,10 +667,20 @@ public sealed partial class MainWindow : Window
         var minutes = Math.Clamp((int)Math.Round(time.TotalMinutes), 0, 1439);
         if (ReferenceEquals(sender, LightTimePicker))
         {
+            if (_edit.LightTime == minutes)
+            {
+                return;
+            }
+
             _edit.LightTime = minutes;
         }
         else
         {
+            if (_edit.DarkTime == minutes)
+            {
+                return;
+            }
+
             _edit.DarkTime = minutes;
         }
 
@@ -669,10 +694,22 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _edit.Latitude = FormatCoordinate(LatitudeBox.Value);
-        _edit.Longitude = FormatCoordinate(LongitudeBox.Value);
-        _edit.SunriseOffset = ToInt(SunriseOffsetBox.Value);
-        _edit.SunsetOffset = ToInt(SunsetOffsetBox.Value);
+        var latitude = FormatCoordinate(LatitudeBox.Value);
+        var longitude = FormatCoordinate(LongitudeBox.Value);
+        var sunriseOffset = ToInt(SunriseOffsetBox.Value);
+        var sunsetOffset = ToInt(SunsetOffsetBox.Value);
+        if (string.Equals(_edit.Latitude, latitude, StringComparison.Ordinal) &&
+            string.Equals(_edit.Longitude, longitude, StringComparison.Ordinal) &&
+            _edit.SunriseOffset == sunriseOffset &&
+            _edit.SunsetOffset == sunsetOffset)
+        {
+            return;
+        }
+
+        _edit.Latitude = latitude;
+        _edit.Longitude = longitude;
+        _edit.SunriseOffset = sunriseOffset;
+        _edit.SunsetOffset = sunsetOffset;
         ScheduleCommit();
     }
 
@@ -682,6 +719,11 @@ public sealed partial class MainWindow : Window
     private void OnTargetToggled(object sender, RoutedEventArgs e)
     {
         if (_initializing)
+        {
+            return;
+        }
+
+        if (_edit.ChangeSystem == SystemToggle.IsOn && _edit.ChangeApps == AppsToggle.IsOn)
         {
             return;
         }
@@ -698,8 +740,43 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_edit.ChangeWallpaper == WallpaperToggle.IsOn)
+        {
+            return;
+        }
+
         _edit.ChangeWallpaper = WallpaperToggle.IsOn;
+        UpdateEnabledStates();
         CommitImmediate();
+    }
+
+    private void OnEnableWallpaperClick(object sender, RoutedEventArgs e)
+    {
+        if (_edit.ChangeWallpaper)
+        {
+            return;
+        }
+
+        SetChangeWallpaper(true);
+        UpdateEnabledStates();
+        CommitImmediate();
+    }
+
+    private void SetChangeWallpaper(bool enabled)
+    {
+        _edit.ChangeWallpaper = enabled;
+        if (WallpaperToggle.IsOn != enabled)
+        {
+            _initializing = true;
+            try
+            {
+                WallpaperToggle.IsOn = enabled;
+            }
+            finally
+            {
+                _initializing = false;
+            }
+        }
     }
 
     private void OnPositionChanged(object sender, SelectionChangedEventArgs e)
@@ -709,7 +786,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (Enum.TryParse<WallpaperPosition>(item.Tag?.ToString(), out var position))
+        if (Enum.TryParse<WallpaperPosition>(item.Tag?.ToString(), out var position) &&
+            _edit.WallpaperPosition != position)
         {
             _edit.WallpaperPosition = position;
             CommitImmediate();
@@ -718,7 +796,7 @@ public sealed partial class MainWindow : Window
 
     private void OnStartupToggled(object sender, RoutedEventArgs e)
     {
-        if (_initializing)
+        if (_initializing || _edit.RunAtStartup == StartupToggle.IsOn)
         {
             return;
         }
@@ -734,6 +812,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_edit.CloseToTray == CloseToTrayToggle.IsOn && _edit.MinimizeToTray == MinimizeToTrayToggle.IsOn)
+        {
+            return;
+        }
+
         _edit.CloseToTray = CloseToTrayToggle.IsOn;
         _edit.MinimizeToTray = MinimizeToTrayToggle.IsOn;
         CommitImmediate();
@@ -741,7 +824,7 @@ public sealed partial class MainWindow : Window
 
     private void OnHotkeyToggled(object sender, RoutedEventArgs e)
     {
-        if (_initializing)
+        if (_initializing || _edit.HotkeyEnabled == HotkeyToggle.IsOn)
         {
             return;
         }
@@ -761,6 +844,12 @@ public sealed partial class MainWindow : Window
         _edit.LightWallpaper = path;
         LightWallpaperPath.Text = path;
         LightPreview.Source = LoadPreview(path);
+        if (!_edit.ChangeWallpaper)
+        {
+            SetChangeWallpaper(true);
+        }
+
+        UpdateEnabledStates();
         CommitImmediate();
     }
 
@@ -775,6 +864,12 @@ public sealed partial class MainWindow : Window
         _edit.DarkWallpaper = path;
         DarkWallpaperPath.Text = path;
         DarkPreview.Source = LoadPreview(path);
+        if (!_edit.ChangeWallpaper)
+        {
+            SetChangeWallpaper(true);
+        }
+
+        UpdateEnabledStates();
         CommitImmediate();
     }
 
@@ -807,17 +902,29 @@ public sealed partial class MainWindow : Window
 
     private void OnClearLightWallpaper(object sender, RoutedEventArgs e)
     {
+        if (string.IsNullOrEmpty(_edit.LightWallpaper))
+        {
+            return;
+        }
+
         _edit.LightWallpaper = string.Empty;
         LightWallpaperPath.Text = "未选择";
         LightPreview.Source = null;
+        UpdateEnabledStates();
         CommitImmediate();
     }
 
     private void OnClearDarkWallpaper(object sender, RoutedEventArgs e)
     {
+        if (string.IsNullOrEmpty(_edit.DarkWallpaper))
+        {
+            return;
+        }
+
         _edit.DarkWallpaper = string.Empty;
         DarkWallpaperPath.Text = "未选择";
         DarkPreview.Source = null;
+        UpdateEnabledStates();
         CommitImmediate();
     }
 
@@ -1224,7 +1331,7 @@ public sealed partial class MainWindow : Window
 
     private void OnCheckForUpdatesToggled(object sender, RoutedEventArgs e)
     {
-        if (_initializing)
+        if (_initializing || _edit.CheckForUpdates == CheckForUpdatesToggle.IsOn)
         {
             return;
         }

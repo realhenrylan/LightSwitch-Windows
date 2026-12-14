@@ -34,20 +34,22 @@ public sealed partial class WallpaperService : IWallpaperService
         {
             using var session = DesktopWallpaperSession.Create();
             var api = session.Api;
-            var count = api.GetMonitorDevicePathCount();
-            var ids = new List<string>((int)Math.Min(count, 16));
-            var wallpapers = new List<string>((int)Math.Min(count, 16));
+            var monitorIds = EnumerateMonitors(api);
+            var ids = new List<string>(monitorIds.Count);
+            var wallpapers = new List<string>(monitorIds.Count);
 
-            for (uint i = 0; i < count; i++)
+            foreach (var id in monitorIds)
             {
-                var id = api.GetMonitorDevicePathAt(i);
-                if (string.IsNullOrEmpty(id))
-                {
-                    continue;
-                }
-
                 ids.Add(id);
-                wallpapers.Add(api.GetWallpaper(id) ?? string.Empty);
+                try
+                {
+                    wallpapers.Add(api.GetWallpaper(id) ?? string.Empty);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Unable to read wallpaper for monitor '{id}': {ex.Message}");
+                    wallpapers.Add(string.Empty);
+                }
             }
 
             WallpaperPosition? position = null;
@@ -71,7 +73,13 @@ public sealed partial class WallpaperService : IWallpaperService
 
     public WallpaperApplyResult Apply(string path, WallpaperPosition position)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return new WallpaperApplyResult(false, 0, false, "壁纸文件不存在。");
+        }
+
+        var fullPath = NormalizePath(path);
+        if (!File.Exists(fullPath))
         {
             return new WallpaperApplyResult(false, 0, false, "壁纸文件不存在。");
         }
@@ -80,30 +88,42 @@ public sealed partial class WallpaperService : IWallpaperService
         {
             using var session = DesktopWallpaperSession.Create();
             var api = session.Api;
-            var count = api.GetMonitorDevicePathCount();
-            if (count == 0)
+            var monitorIds = EnumerateMonitors(api);
+
+            try
             {
-                throw new InvalidOperationException("系统未报告任何显示器。");
+                api.SetPosition(position);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"Unable to set wallpaper position ({position}): {ex.Message}");
             }
 
-            api.SetPosition(position);
-
             var updated = 0;
-            for (uint i = 0; i < count; i++)
+            Exception? lastMonitorError = null;
+            foreach (var id in monitorIds)
             {
-                var id = api.GetMonitorDevicePathAt(i);
-                if (string.IsNullOrEmpty(id))
+                try
                 {
-                    continue;
+                    api.SetWallpaper(id, fullPath);
+                    updated++;
                 }
-
-                api.SetWallpaper(id, path);
-                updated++;
+                catch (Exception ex)
+                {
+                    lastMonitorError = ex;
+                    Log.Warn($"IDesktopWallpaper.SetWallpaper failed for monitor '{id}': {ex.Message}");
+                }
             }
 
             if (updated == 0)
             {
-                throw new InvalidOperationException("没有可设置壁纸的显示器。");
+                // NULL monitorId instructs Windows to apply the image to every monitor.
+                api.SetWallpaper(null, fullPath);
+                updated = Math.Max(1, monitorIds.Count);
+            }
+            else if (lastMonitorError is not null)
+            {
+                Log.Info($"Wallpaper applied to {updated}/{monitorIds.Count} monitors via IDesktopWallpaper.");
             }
 
             return new WallpaperApplyResult(true, updated, false, null);
@@ -111,7 +131,7 @@ public sealed partial class WallpaperService : IWallpaperService
         catch (Exception ex)
         {
             Log.Warn($"IDesktopWallpaper failed ({ex.Message}); trying SystemParametersInfo");
-            var fallback = ApplyViaSystemParameters(path, position);
+            var fallback = ApplyViaSystemParameters(fullPath, position);
             return fallback with { Error = fallback.Success ? null : $"{ex.Message} {fallback.Error}".Trim() };
         }
     }
@@ -225,6 +245,57 @@ public sealed partial class WallpaperService : IWallpaperService
         return null;
     }
 
+    private static List<string> EnumerateMonitors(IDesktopWallpaper api)
+    {
+        var count = api.GetMonitorDevicePathCount();
+        var capacity = (int)Math.Min(count, 16);
+        var active = new List<string>(capacity);
+        var all = new List<string>(capacity);
+
+        for (uint i = 0; i < count; i++)
+        {
+            string? id;
+            try
+            {
+                id = api.GetMonitorDevicePathAt(i);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"GetMonitorDevicePathAt({i}) failed: {ex.Message}");
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(id))
+            {
+                continue;
+            }
+
+            all.Add(id);
+
+            // Disconnected/ghost monitors still appear in GetMonitorDevicePathCount(),
+            // but GetMonitorRect returns S_FALSE / error or an empty rect for them.
+            if (IsActiveMonitor(api, id))
+            {
+                active.Add(id);
+            }
+        }
+
+        return active.Count > 0 ? active : all;
+    }
+
+    private static bool IsActiveMonitor(IDesktopWallpaper api, string monitorId)
+    {
+        try
+        {
+            var hr = api.GetMonitorRect(monitorId, out var rect);
+            return hr == SOk && rect.Right > rect.Left && rect.Bottom > rect.Top;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static string NormalizePath(string path)
     {
         var trimmed = path.Trim().Trim('"');
@@ -283,7 +354,8 @@ public sealed partial class WallpaperService : IWallpaperService
 
         uint GetMonitorDevicePathCount();
 
-        NativeRect GetMonitorRect(string monitorId);
+        [PreserveSig]
+        int GetMonitorRect(string monitorId, out NativeRect displayRect);
 
         void SetBackgroundColor(uint color);
 
@@ -292,8 +364,6 @@ public sealed partial class WallpaperService : IWallpaperService
         void SetPosition(WallpaperPosition position);
 
         WallpaperPosition GetPosition();
-
-        void Enable([MarshalAs(UnmanagedType.Bool)] bool enable);
     }
 
     [StructLayout(LayoutKind.Sequential)]

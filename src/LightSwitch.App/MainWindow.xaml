@@ -165,10 +165,23 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="壁纸" Style="{StaticResource SectionTitleStyle}" VerticalAlignment="Center" />
-                            <ToggleSwitch x:Name="WallpaperToggle" Grid.Column="1" OnContent="启用"
-                                          OffContent="关闭" Toggled="OnWallpaperToggled" />
+                            <TextBlock Text="壁纸" Style="{StaticResource SectionTitleStyle}" Margin="0" VerticalAlignment="Center" />
+                            <ToggleSwitch x:Name="WallpaperToggle" Grid.Column="1" MinWidth="0"
+                                          VerticalAlignment="Center"
+                                          OnContent="启用" OffContent="关闭"
+                                          Toggled="OnWallpaperToggled" />
                         </Grid>
+
+                        <InfoBar x:Name="WallpaperDisabledBar"
+                                 IsOpen="False"
+                                 IsClosable="False"
+                                 Severity="Warning"
+                                 Title="壁纸自动切换未启用"
+                                 Message="已选择壁纸，但自动切换开关处于关闭状态；切换深浅外观时不会更换壁纸。">
+                            <InfoBar.ActionButton>
+                                <Button Content="立即启用" Click="OnEnableWallpaperClick" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
 
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
@@ -241,7 +254,8 @@
                             </StackPanel>
                         </Grid>
 
-                        <TextBlock Text="切换外观时，LightSwitch 会把对应壁纸应用到每一台显示器；启用开关后无需再手动设置。"
+                        <TextBlock x:Name="WallpaperHintText"
+                                   Text="选择浅色或深色壁纸后会自动开启切换；切换外观时，LightSwitch 会把对应壁纸应用到每一台显示器。"
                                    Style="{StaticResource SettingDescriptionStyle}" />
                     </StackPanel>
                 </Border>

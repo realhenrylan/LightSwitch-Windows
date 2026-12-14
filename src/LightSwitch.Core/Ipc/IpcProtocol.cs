@@ -71,6 +71,10 @@ public sealed class IpcEnvelope
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Light { get; set; }
 
+    [JsonPropertyName("revision")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Revision { get; set; }
+
     public static IpcEnvelope CreateRequest(string method) => new()
     {
         Kind = IpcKinds.Request,

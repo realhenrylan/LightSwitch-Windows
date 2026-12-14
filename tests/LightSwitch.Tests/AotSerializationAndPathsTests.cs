@@ -162,6 +162,14 @@ public class AotSerializationAndPathsTests
         Assert.NotNull(decodedEvt);
         Assert.Equal(IpcKinds.Event, decodedEvt!.Kind);
         Assert.Equal(IpcEvents.DaemonExiting, decodedEvt.Method);
+        Assert.Null(decodedEvt.Revision);
+
+        var stateEvt = IpcEnvelope.CreateEvent(IpcEvents.StateUpdated);
+        stateEvt.Revision = 42;
+        var stateBytes = IpcProtocol.SerializeLineBytes(stateEvt);
+        var decodedState = IpcProtocol.DeserializeLine(Encoding.UTF8.GetString(stateBytes).TrimEnd('\n'));
+        Assert.NotNull(decodedState);
+        Assert.Equal(42L, decodedState!.Revision);
     }
 
     [Fact]

@@ -70,6 +70,40 @@ public class MultiProcessLoggingAndLifecycleTests
     }
 
     [Fact]
+    public void WallpaperService_Matches_NormalizesPathsAndChecksEveryMonitor()
+    {
+        var service = new WallpaperService();
+        var snapshot = new WallpaperSnapshot(
+            new[] { "MON1", "MON2" },
+            new[] { @"C:\Wallpapers\Light.png", @"C:\Wallpapers\Light.png" },
+            WallpaperPosition.Fill,
+            null);
+
+        Assert.True(service.Matches(snapshot, @"c:/Wallpapers/light.png", WallpaperPosition.Fill));
+        Assert.False(service.Matches(snapshot, @"C:\Wallpapers\Light.png", WallpaperPosition.Fit));
+        Assert.False(service.Matches(snapshot, @"C:\Wallpapers\Dark.png", WallpaperPosition.Fill));
+
+        var partialMismatch = new WallpaperSnapshot(
+            new[] { "MON1", "MON2" },
+            new[] { @"C:\Wallpapers\Light.png", string.Empty },
+            WallpaperPosition.Fill,
+            null);
+        Assert.False(service.Matches(partialMismatch, @"C:\Wallpapers\Light.png", WallpaperPosition.Fill));
+
+        var spiOnly = new WallpaperSnapshot(
+            Array.Empty<string>(),
+            Array.Empty<string>(),
+            null,
+            @"C:\Wallpapers\Light.png");
+        Assert.False(service.Matches(spiOnly, @"C:\Wallpapers\Light.png", WallpaperPosition.Fill));
+
+        var missingResult = service.Apply(
+            Path.Combine(Path.GetTempPath(), $"LightSwitch-missing-{Guid.NewGuid():N}.png"),
+            WallpaperPosition.Fill);
+        Assert.False(missingResult.Success);
+    }
+
+    [Fact]
     public void DualProcessLifecycle_FlushSaveAndExitDaemonViaIpc()
     {
         var configPath = Path.Combine(Path.GetTempPath(), $"LightSwitch-dual-{Guid.NewGuid():N}.json");

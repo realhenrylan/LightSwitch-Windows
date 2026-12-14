@@ -23,10 +23,12 @@ public sealed class SettingsHostClient : IDisposable
     private readonly UpdateService _updateService;
     private readonly CancellationTokenSource _updateCancellation = new();
     private readonly SemaphoreSlim _updateGate = new(1, 1);
+    private readonly object _snapshotGate = new();
 
     private IpcClient? _ipc;
     private EventWaitHandle? _activateEvent;
     private RegisteredWaitHandle? _activateRegistration;
+    private long _appliedRevision = -1;
     private bool _exiting;
     private bool _daemonExiting;
 
@@ -113,9 +115,7 @@ public sealed class SettingsHostClient : IDisposable
                 return false;
             }
 
-            Settings = snapshot.Settings.Clone();
-            Settings.Normalize();
-            State = snapshot.State;
+            ApplyResponseSnapshot(snapshot);
             DaemonVersion = snapshot.DaemonVersion ?? string.Empty;
 
             if (Settings.CheckForUpdates)
@@ -201,15 +201,7 @@ public sealed class SettingsHostClient : IDisposable
         {
             settings.Normalize();
             var res = await _ipc.SaveSettingsAsync(settings, evaluate).ConfigureAwait(false);
-            if (res.Settings is not null)
-            {
-                Settings = res.Settings.Clone();
-            }
-
-            if (res.State is not null)
-            {
-                State = res.State;
-            }
+            ApplyResponseSnapshot(res);
 
             return res.Ok == true ? null : res.Error ?? "无法保存设置。";
         }
@@ -490,14 +482,29 @@ public sealed class SettingsHostClient : IDisposable
 
     private void ApplyResponseSnapshot(IpcEnvelope res)
     {
-        if (res.Settings is not null)
+        lock (_snapshotGate)
         {
-            Settings = res.Settings.Clone();
-        }
+            if (res.Revision is { } revision)
+            {
+                if (revision < _appliedRevision)
+                {
+                    return;
+                }
 
-        if (res.State is not null)
-        {
-            State = res.State;
+                _appliedRevision = revision;
+            }
+
+            if (res.Settings is not null)
+            {
+                var normalized = res.Settings.Clone();
+                normalized.Normalize();
+                Settings = normalized;
+            }
+
+            if (res.State is not null)
+            {
+                State = res.State;
+            }
         }
     }
 
@@ -514,6 +521,7 @@ public sealed class SettingsHostClient : IDisposable
             {
                 var nextSettings = evt.Settings?.Clone();
                 var nextState = evt.State;
+                var revision = evt.Revision;
                 DispatchToUi(() =>
                 {
                     if (_exiting)
@@ -521,18 +529,36 @@ public sealed class SettingsHostClient : IDisposable
                         return;
                     }
 
-                    if (nextSettings is not null)
+                    AppSettings currentSettings;
+                    EngineState currentState;
+                    lock (_snapshotGate)
                     {
-                        nextSettings.Normalize();
-                        Settings = nextSettings;
+                        if (revision is { } rev)
+                        {
+                            if (rev <= _appliedRevision)
+                            {
+                                return;
+                            }
+
+                            _appliedRevision = rev;
+                        }
+
+                        if (nextSettings is not null)
+                        {
+                            nextSettings.Normalize();
+                            Settings = nextSettings;
+                        }
+
+                        if (nextState is not null)
+                        {
+                            State = nextState;
+                        }
+
+                        currentSettings = Settings;
+                        currentState = State;
                     }
 
-                    if (nextState is not null)
-                    {
-                        State = nextState;
-                    }
-
-                    StateUpdated?.Invoke(Settings, State);
+                    StateUpdated?.Invoke(currentSettings, currentState);
                 });
                 break;
             }
